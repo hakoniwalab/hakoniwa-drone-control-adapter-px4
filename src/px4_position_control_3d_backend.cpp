@@ -10,6 +10,7 @@
 #include <cfloat>
 #include <optional>
 #include <cmath>
+#include <stdexcept>
 
 namespace hakoniwa::drone::control_adapter {
 
@@ -178,6 +179,7 @@ void Px4PositionControl3DBackend::reset()
     trajectory_->land_velocity = 0.0;
     trajectory_->land_acceleration = 0.0;
     yaw_locked_ = false;
+    descending_ = false;
 }
 
 // FlightModeManager runs on every position update (each position-control cycle, position or velocity
@@ -193,6 +195,10 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
     const PositionControl3DPositionInput& requested,
     double dt_sec)
 {
+    if (requested.flight_phase == FlightPhase::Descend) {
+        return run_descend(requested, dt_sec > 0.0 ? dt_sec : 0.0);
+    }
+    descending_ = false;
     PositionControl3DPositionInput input = requested;
     apply_landing(input, dt_sec > 0.0 ? dt_sec : 0.0);
     yaw_locked_ = false;  // a position target gives its own heading
@@ -546,10 +552,69 @@ void Px4PositionControl3DBackend::apply_landing(PositionControl3DPositionInput& 
     input.feedforward_acceleration = Vector3D{0.0, 0.0, tr.land_acceleration};
 }
 
+// FlightTaskDescend (PX4's mode without a horizontal position): MPC_LAND_SPEED downward, level, the
+// heading held. The horizontal state is hidden from the controller, as MulticopterPositionControl does
+// when the estimator's is not valid.
+PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
+    const PositionControl3DPositionInput& input,
+    double dt_sec)
+{
+    auto& tr = *trajectory_;
+    if (!descending_) {
+        descending_ = true;
+        descend_yaw_rad_ = input.state.yaw_rad;
+    }
+    // Any later phase starts from the vehicle's state, and does not resume a takeoff.
+    tr.phase_seen = true;
+    tr.started = false;
+    tr.takeoff_active = false;
+    tr.landing = false;
+    tr.unsmoothed_velocity_z = 0.f;
+    yaw_locked_ = false;
+    advance_trajectory_clock(dt_sec);
+
+    PositionControl3DState vehicle = input.state;
+    vehicle.velocity.x = 0.0;  // resets the horizontal velocity filter, as PX4
+    vehicle.velocity.y = 0.0;
+    PositionControlStates state{};
+    state.position = matrix::Vector3f{NAN, NAN, f64(vehicle.position.z)};
+    state.velocity = to_px4_vector(vehicle.velocity);
+    const bool vertical_velocity_valid = std::isfinite(state.velocity(2));
+    if (vertical_velocity_valid) {
+        velocity_filter_->apply(state.velocity, state.acceleration, f64(dt_sec));
+    }
+    else {
+        velocity_filter_->reset();
+    }
+    state.velocity(0) = state.velocity(1) = NAN;
+    state.acceleration(0) = state.acceleration(1) = NAN;
+    state.yaw = f64(vehicle.yaw_rad);
+    controller_->setState(state);
+
+    trajectory_setpoint_s setpoint = PositionControl::empty_trajectory_setpoint;
+    setpoint.acceleration[0] = 0.f;
+    setpoint.acceleration[1] = 0.f;
+    if (vertical_velocity_valid) {
+        setpoint.velocity[2] = f64(config_.trajectory.land_speed_mps);
+    }
+    else {
+        setpoint.acceleration[2] = 0.3f;
+    }
+    setpoint.yaw = f64(input.target_yaw_rad.value_or(descend_yaw_rad_));
+    apply_takeoff(setpoint, dt_sec);
+    controller_->resetIntegralXY();  // MulticopterPositionControl: the horizontal velocity is not controlled
+    controller_->setInputSetpoint(setpoint);
+    if (!controller_->update(f64(dt_sec))) {
+        throw std::runtime_error("PX4 position control rejected the descend setpoint");
+    }
+    return make_output(*controller_, config_.hover_thrust, std::nullopt);
+}
+
 PositionControl3DOutput Px4PositionControl3DBackend::run_velocity(
     const PositionControl3DVelocityInput& input,
     double dt_sec)
 {
+    descending_ = false;
     trajectory_->started = false;  // a later position target starts its trajectory from the vehicle
     advance_trajectory_clock(dt_sec);
     apply_common_state(*controller_, input.state, *velocity_filter_, dt_sec);

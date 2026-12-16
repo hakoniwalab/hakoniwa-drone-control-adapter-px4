@@ -39,6 +39,7 @@ add_library(hakoniwa_drone_control_adapter_px4 STATIC
     src/px4_control_allocation_hakoniwa_converter.cpp
     src/px4_control_allocation_backend.cpp
     src/px4_ekf_adapter.cpp
+    src/px4_flight_supervisor.cpp
     src/px4_horizontal_position_control_backend.cpp
     src/px4_position_control_3d_backend.cpp
     src/px4_rate_control_backend.cpp
@@ -165,6 +166,14 @@ target_sources(hakoniwa_drone_control_adapter_px4 PRIVATE
     ${PX4_ROOT}/src/lib/motion_planning/PositionSmoothing.cpp
     ${PX4_ROOT}/src/lib/motion_planning/VelocitySmoothing.cpp
     ${PX4_ROOT}/src/lib/motion_planning/HeadingSmoothing.cpp)
+
+# PX4's Commander failsafe state machine, unmodified, for Px4FlightSupervisor. It finds the PX4
+# parts it needs (messages, events, parameters) in px4_stubs.
+target_sources(hakoniwa_drone_control_adapter_px4 PRIVATE
+    ${PX4_ROOT}/src/modules/commander/failsafe/failsafe.cpp
+    ${PX4_ROOT}/src/modules/commander/failsafe/framework.cpp
+    ${PX4_ROOT}/src/modules/commander/ModeUtil/mode_requirements.cpp
+    ${PX4_ROOT}/src/lib/hysteresis/hysteresis.cpp)
 
 install(
     TARGETS hakoniwa_drone_control_adapter_px4
@@ -307,6 +316,12 @@ target_link_libraries(px4_manual_yaw_lock_test
     PRIVATE hakoniwa_drone_control_adapter_px4
 )
 add_test(NAME px4_manual_yaw_lock_test COMMAND px4_manual_yaw_lock_test)
+
+foreach(failsafe_test px4_flight_supervisor_test px4_flight_supervisor_ekf_test px4_descend_test)
+    add_executable(${failsafe_test} test/${failsafe_test}.cpp)
+    target_link_libraries(${failsafe_test} PRIVATE hakoniwa_drone_control_adapter_px4)
+    add_test(NAME ${failsafe_test} COMMAND ${failsafe_test})
+endforeach()
 
 add_executable(px4_ekf_sensor_delay_smoke
     test/px4_ekf_sensor_delay_smoke.cpp
@@ -530,6 +545,11 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(
     NAME compose_px4_rate_control_config_smoke
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/compose_px4_rate_control_config_smoke.py
+)
+
+add_test(
+    NAME px4_message_stand_in_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/px4_message_stand_in_test.py
 )
 
 # The PX4 IMU filter path is standard behavior.

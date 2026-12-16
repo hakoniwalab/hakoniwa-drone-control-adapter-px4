@@ -5,6 +5,7 @@
 #include "hakoniwa/drone/control_adapter/px4_altitude_control_backend.hpp"
 #include "hakoniwa/drone/control_adapter/px4_attitude_control_backend.hpp"
 #include "hakoniwa/drone/control_adapter/px4_control_allocation_backend.hpp"
+#include "hakoniwa/drone/control_adapter/px4_flight_supervisor.hpp"
 #include "hakoniwa/drone/control_adapter/px4_horizontal_position_control_backend.hpp"
 #include "hakoniwa/drone/control_adapter/px4_position_control_3d_backend.hpp"
 #include "hakoniwa/drone/control_adapter/px4_rate_control_backend.hpp"
@@ -26,6 +27,7 @@ struct Px4ControllerConfig {
     Px4AltitudeControlBackendConfig altitude_control{};
     Px4AttitudeControlBackendConfig attitude_control{};
     Px4ControlAllocationBackendConfig control_allocation{};
+    Px4FlightSupervisorConfig flight_supervisor{};
     Px4HorizontalPositionControlBackendConfig horizontal_control{};
     Px4PositionControl3DBackendConfig position_control{};
     Px4RateControlBackendConfig rate_control{};

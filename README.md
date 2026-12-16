@@ -108,6 +108,10 @@ PX4 source files currently compiled by this repository:
 - `thirdparty/PX4-Autopilot/src/modules/mc_pos_control/PositionControl/PositionControl.cpp`
 - `thirdparty/PX4-Autopilot/src/lib/control_allocation/control_allocation/ControlAllocation.cpp`
 - `thirdparty/PX4-Autopilot/src/lib/control_allocation/control_allocation/ControlAllocationPseudoInverse.cpp`
+- `thirdparty/PX4-Autopilot/src/modules/commander/failsafe/failsafe.cpp`
+- `thirdparty/PX4-Autopilot/src/modules/commander/failsafe/framework.cpp`
+- `thirdparty/PX4-Autopilot/src/modules/commander/ModeUtil/mode_requirements.cpp`
+- `thirdparty/PX4-Autopilot/src/lib/hysteresis/hysteresis.cpp`
 
 PX4 headers and support code currently used by this repository include:
 
@@ -132,6 +136,8 @@ PX4-facing headers directly included from adapter-side implementation code:
   - `PositionControl.hpp`
 - `src/px4_control_allocation_backend.cpp`
   - `ControlAllocationPseudoInverse.hpp`
+- `src/px4_flight_supervisor.cpp`
+  - `failsafe.h`, `mode_requirements.hpp`, `hysteresis.h`
 
 Local compatibility headers shipped by this repository for PX4 integration:
 
@@ -141,6 +147,8 @@ Local compatibility headers shipped by this repository for PX4 integration:
 - `include/uORB/topics/trajectory_setpoint.h`
 - `include/uORB/topics/vehicle_attitude_setpoint.h`
 - `include/uORB/topics/vehicle_local_position_setpoint.h`
+- `px4_stubs/` (not installed): parameters, time, log, event and message stand-ins for the PX4
+  sources above. `test/px4_message_stand_in_test.py` compares the failsafe messages with PX4's `.msg` files
 
 License grouping:
 
@@ -246,6 +254,7 @@ Implemented control layers:
 - `IAltitudeControlBackend`
 - `IHorizontalPositionControlBackend`
 - `IControlAllocationBackend`
+- `IFlightSupervisor` (`Px4FlightSupervisor`, PX4's Commander failsafe; [parameters](docs/px4-controller-config.md#flight-supervisor))
 
 Current repository contents now include:
 

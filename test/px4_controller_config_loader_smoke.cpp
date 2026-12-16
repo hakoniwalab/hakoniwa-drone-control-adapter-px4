@@ -328,6 +328,36 @@ int main()
     require(nearly_equal(trajectory.tilt_max_land_rad, 15.0 * M_PI / 180.0),
         "MPC_TILTMAX_LND must be converted to radians");
 
+    const auto supervisor_defaults = loader.load_from_text(sample_config_text()).flight_supervisor;
+    require(supervisor_defaults.manual_control_loss_action == 2, "NAV_RCL_ACT must default to PX4's 2");
+    require(nearly_equal(supervisor_defaults.failsafe_action_delay_sec, 5.0), "COM_FAIL_ACT_T must default to 5");
+    auto explicit_supervisor = sample_config_text();
+    replace_once(explicit_supervisor, position_marker,
+        position_marker
+        + "      \"NAV_RCL_ACT\": 3,\n"
+          "      \"COM_RCL_EXCEPT\": 2,\n"
+          "      \"COM_RC_LOSS_T\": 0.7,\n"
+          "      \"COM_FAIL_ACT_T\": 4.0,\n"
+          "      \"COM_POS_FS_EPH\": -1,\n"
+          "      \"COM_SPOOLUP_TIME\": 0.8,\n"
+          "      \"CBRK_FLIGHTTERM\": 0,\n"
+          "      \"FD_FAIL_R\": 50.0,\n"
+          "      \"FD_FAIL_P\": 45.0,\n"
+          "      \"FD_FAIL_R_TTRI\": 0.4,\n"
+          "      \"FD_FAIL_P_TTRI\": 0.2,\n");
+    const auto supervisor = loader.load_from_text(explicit_supervisor).flight_supervisor;
+    require(supervisor.manual_control_loss_action == 3, "NAV_RCL_ACT not loaded");
+    require(supervisor.manual_control_loss_exceptions == 2, "COM_RCL_EXCEPT not loaded");
+    require(nearly_equal(supervisor.manual_control_loss_timeout_sec, 0.7), "COM_RC_LOSS_T not loaded");
+    require(nearly_equal(supervisor.failsafe_action_delay_sec, 4.0), "COM_FAIL_ACT_T not loaded");
+    require(nearly_equal(supervisor.position_error_limit_m, -1.0), "COM_POS_FS_EPH not loaded");
+    require(nearly_equal(supervisor.spoolup_sec, 0.8), "COM_SPOOLUP_TIME not loaded");
+    require(supervisor.flight_termination_breaker == 0, "CBRK_FLIGHTTERM not loaded");
+    require(nearly_equal(supervisor.max_roll_deg, 50.0), "FD_FAIL_R not loaded");
+    require(nearly_equal(supervisor.max_pitch_deg, 45.0), "FD_FAIL_P not loaded");
+    require(nearly_equal(supervisor.max_roll_time_sec, 0.4), "FD_FAIL_R_TTRI not loaded");
+    require(nearly_equal(supervisor.max_pitch_time_sec, 0.2), "FD_FAIL_P_TTRI not loaded");
+
     std::cout << "loader smoke test passed" << std::endl;
     return EXIT_SUCCESS;
 }

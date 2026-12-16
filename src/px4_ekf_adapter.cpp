@@ -57,6 +57,7 @@ void Px4EkfAdapter::reset()
 #endif
     initialized_ = false;
     last_input_time_usec_ = 0;
+    last_imu_time_usec_ = 0;
 }
 
 void Px4EkfAdapter::set_config(const EkfAdapterConfig& config)
@@ -254,6 +255,7 @@ void Px4EkfAdapter::push_imu(const EkfImuInput& exact_input, double dt_sec)
 
     ensure_initialized(input.time_usec);
     last_input_time_usec_ = input.time_usec;
+    last_imu_time_usec_ = input.time_usec;
 
     estimator::imuSample imu{};
     imu.time_us = input.time_usec;
@@ -429,6 +431,26 @@ EkfEstimatedState Px4EkfAdapter::get_estimated_state() const
     state.vertical_position_innovation_test_ratio =
         static_cast<double>(ekf_->getVerticalPositionInnovationTestRatio());
     return state;
+}
+
+Px4EstimatorStatus Px4EkfAdapter::get_estimator_status() const
+{
+    Px4EstimatorStatus status{};
+    if (!initialized_) {
+        return status;
+    }
+    // EKF2::PublishAttitude, PublishLocalPosition and PublishGlobalPosition
+    status.imu_time_usec = last_imu_time_usec_;
+    status.attitude_valid = ekf_->attitude_valid();
+    status.horizontal_position_valid = ekf_->isLocalHorizontalPositionValid();
+    status.altitude_valid = ekf_->isLocalVerticalPositionValid() || ekf_->isLocalVerticalVelocityValid();
+    status.global_position_published = ekf_->global_origin_valid() && ekf_->control_status_flags().yaw_align;
+    status.global_position_valid = ekf_->isGlobalHorizontalPositionValid() && ekf_->isGlobalVerticalPositionValid();
+    float eph = 0.f;
+    float epv = 0.f;
+    ekf_->get_ekf_lpos_accuracy(&eph, &epv);
+    status.horizontal_position_error_m = static_cast<double>(eph);
+    return status;
 }
 
 }  // namespace hakoniwa::drone::control_adapter

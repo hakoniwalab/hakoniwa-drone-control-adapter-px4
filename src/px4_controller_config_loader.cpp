@@ -5,6 +5,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 #ifdef HAKO_ENABLE_SENSOR_MODEL_V2
     // [SEN-COM-340] Load PX4 board rotation and IMU/GPS offsets for v2 compensation.
@@ -383,6 +384,27 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
         optional("MPC_Z_V_AUTO_DN", trajectory.velocity_down_mps);
         optional("MPC_YAWRAUTO_MAX", trajectory.yaw_rate_max_deg_s);
         optional("MPC_YAWRAUTO_ACC", trajectory.yaw_acceleration_max_deg_s2);
+    }
+
+    // The flight supervisor's parameters, optional with PX4's defaults.
+    {
+        auto& supervisor = config.flight_supervisor;
+        const auto optional = [&text](const char* key, auto& value) {
+            if (has_key(text, key)) {
+                value = static_cast<std::decay_t<decltype(value)>>(extract_number(text, key));
+            }
+        };
+        optional("NAV_RCL_ACT", supervisor.manual_control_loss_action);
+        optional("COM_RCL_EXCEPT", supervisor.manual_control_loss_exceptions);
+        optional("COM_RC_LOSS_T", supervisor.manual_control_loss_timeout_sec);
+        optional("COM_FAIL_ACT_T", supervisor.failsafe_action_delay_sec);
+        optional("COM_POS_FS_EPH", supervisor.position_error_limit_m);
+        optional("COM_SPOOLUP_TIME", supervisor.spoolup_sec);
+        optional("CBRK_FLIGHTTERM", supervisor.flight_termination_breaker);
+        optional("FD_FAIL_R", supervisor.max_roll_deg);
+        optional("FD_FAIL_P", supervisor.max_pitch_deg);
+        optional("FD_FAIL_R_TTRI", supervisor.max_roll_time_sec);
+        optional("FD_FAIL_P_TTRI", supervisor.max_pitch_time_sec);
     }
 
     config.rate_control.gains.roll.p = extract_number(text, "MC_ROLLRATE_P");

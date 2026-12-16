@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hakoniwa/drone/control_adapter/ekf_adapter.hpp"
+#include "hakoniwa/drone/control_adapter/px4_flight_supervisor.hpp"
 #include "hakoniwa/drone/control_adapter/px4_sensor_data_type.hpp"
 #include "hakoniwa/drone/control_adapter/px4_sensor_model_v2.hpp"
 
@@ -28,6 +29,9 @@ public:
 
     EkfEstimatedState get_estimated_state() const override;
 
+    // For Px4FlightSupervisor: the validity and accuracy as EKF2 publishes them.
+    Px4EstimatorStatus get_estimator_status() const;
+
     // PX4's expected sensor delays (SENS_GPS0_DELAY, EKF2_BARO_DELAY), PX4-specific and outside the
     // Control Link EKF config. PX4 stamps a GPS sample SENS_GPS0_DELAY earlier (VehicleGPSPosition)
     // and EKF2 shifts a baro sample by EKF2_BARO_DELAY. Not called: no delay, as before.
@@ -48,6 +52,7 @@ private:
     ::Ekf* ekf_{nullptr};
     bool initialized_{false};
     std::uint64_t last_input_time_usec_{0};
+    std::uint64_t last_imu_time_usec_{0};
     double gps_delay_ms_{0.0};
     double baro_delay_ms_{0.0};
     Px4SensorDataTypes sensor_data_types_{};

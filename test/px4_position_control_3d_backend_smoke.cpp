@@ -171,7 +171,9 @@ int main()
     Px4PositionControl3DBackend partial_smoothed(trajectory_config);
     const auto nan_direct = partial_direct.run_position(partial, 0.01);
     const auto nan_smoothed = partial_smoothed.run_position(partial, 0.01);
-    require(nearly_equal(nan_direct.debug_thrust_sp->x, nan_smoothed.debug_thrust_sp->x),
+    // PX4 rejects a vertical axis without any setpoint: no thrust setpoint on either side.
+    require(!nan_direct.debug_thrust_sp.has_value() && !nan_smoothed.debug_thrust_sp.has_value()
+            && nearly_equal(nan_direct.thrust.body_z, nan_smoothed.thrust.body_z),
         "partial position target must bypass trajectory generation");
 
     smoothed_backend.reset();

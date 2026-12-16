@@ -131,6 +131,7 @@ private:
         ::trajectory_setpoint_s& setpoint);
     void apply_takeoff(::trajectory_setpoint_s& setpoint, double dt_sec);
     void apply_landing(PositionControl3DPositionInput& input, double dt_sec);
+    PositionControl3DOutput run_descend(const PositionControl3DPositionInput& input, double dt_sec);
 
     Px4PositionControl3DBackendConfig config_{};
     ::PositionControl* controller_{nullptr};
@@ -140,6 +141,8 @@ private:
     void advance_trajectory_clock(double dt_sec);
     bool yaw_locked_{false};                 // manual_yaw_lock: a heading is held
     double locked_yaw_rad_{0.0};
+    bool descending_{false};                 // FlightPhase::Descend: the heading at its start is held
+    double descend_yaw_rad_{0.0};
 };
 
 }  // namespace hakoniwa::drone::control_adapter
