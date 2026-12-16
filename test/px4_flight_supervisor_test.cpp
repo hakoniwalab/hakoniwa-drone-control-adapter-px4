@@ -1,6 +1,7 @@
 // Px4FlightSupervisor: the decisions of PX4's failsafe for the inputs the adapter provides.
 #include "hakoniwa/drone/control_adapter/px4_flight_supervisor.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -215,6 +216,50 @@ void excessive_tilt()
     require(is(d.output, ActiveFlightMode::Terminate, FlightModeReason::ExcessiveTilt, "DISARM"), "DISARM");
 }
 
+void excessive_tilt_warning_timing()
+{
+    constexpr int health_check_interval_ms = 100;
+    constexpr int decision_interval_ms = 10;
+    constexpr int roll_hysteresis_ms = 300;  // FD_FAIL_R_TTRI
+    constexpr int warning_limit_ms = roll_hysteresis_ms + 2 * decision_interval_ms;
+    constexpr int clear_limit_ms = 2 * decision_interval_ms;
+
+    const auto wait_for_warning_state = [](Vehicle& v, bool warning) {
+        const auto start = v.input.time_usec;
+        while (v.output.warning != warning && v.input.time_usec - start < 500'000) {
+            v.step();
+        }
+        require(v.output.warning == warning, "the tilt warning must change state");
+        return (v.input.time_usec - start) / 1000;
+    };
+
+    std::uint64_t longest_warning_ms = 0;
+    std::uint64_t longest_clear_ms = 0;
+    for (int phase_ms = 0; phase_ms < health_check_interval_ms; ++phase_ms) {
+        Vehicle v({}, true, 1000);
+        v.run(phase_ms / 1000.0);
+        v.tilt(70.0);
+        longest_warning_ms = std::max(longest_warning_ms, wait_for_warning_state(v, true));
+        require(is(v.output, ActiveFlightMode::Normal, FlightModeReason::ExcessiveTilt, "AUTO_LOITER"),
+            "the excessive tilt warning must keep the requested mode");
+
+        // Selecting Warn runs a health check and starts a new 100 ms cycle.
+        v.run((health_check_interval_ms + phase_ms) / 1000.0);
+        v.tilt(0.0);
+        longest_clear_ms = std::max(longest_clear_ms, wait_for_warning_state(v, false));
+        require(is(v.output, ActiveFlightMode::Normal, FlightModeReason::None, "AUTO_LOITER"),
+            "returning to level must clear the excessive tilt reason");
+    }
+
+    if (longest_warning_ms > warning_limit_ms || longest_clear_ms > clear_limit_ms) {
+        std::cerr << "px4_flight_supervisor_test: tilt warning took up to " << longest_warning_ms
+                  << " ms (limit " << warning_limit_ms << " ms), clearing took up to " << longest_clear_ms
+                  << " ms (limit " << clear_limit_ms << " ms)" << std::endl;
+    }
+    require(longest_warning_ms <= warning_limit_ms && longest_clear_ms <= clear_limit_ms,
+        "a tilt change must reach the failsafe within two decisions after the hysteresis");
+}
+
 void sensors_stopped()
 {
     Vehicle v;
@@ -368,6 +413,7 @@ int main()
     manual_control_loss_default_returns_home();
     flight_without_manual_control();
     excessive_tilt();
+    excessive_tilt_warning_timing();
     sensors_stopped();
     vehicles_keep_their_own_parameters();
     motor_current_checks();

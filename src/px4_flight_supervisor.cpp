@@ -196,6 +196,7 @@ struct Px4FlightSupervisor::State {
     failsafe_flags_s flags{};
     systemlib::Hysteresis roll_failure{false};
     systemlib::Hysteresis pitch_failure{false};
+    bool tilt_changed{false};
     std::array<MotorCurrentCheck, kMaxEscCount> motor_checks{};
 
     PositionValidity local_position;
@@ -234,8 +235,8 @@ struct Px4FlightSupervisor::State {
         flags.manual_control_signal_lost = true;
     }
 
-    // FailureDetector::updateAttitudeStatus. Returns true when a failure appears or disappears.
-    bool update_tilt(const Px4FlightSupervisorConfig& config, const FlightSupervisorInput& input)
+    // FailureDetector::updateAttitudeStatus. Keep changes pending until the health check.
+    void update_tilt(const Px4FlightSupervisorConfig& config, const FlightSupervisorInput& input)
     {
         const bool before = tilt_failure();
         if (!input.armed) {
@@ -253,7 +254,7 @@ struct Px4FlightSupervisor::State {
             pitch_failure.set_state_and_update(
                 max_pitch > FLT_EPSILON && std::fabs(euler.theta()) > max_pitch, input.time_usec);
         }
-        return before != tilt_failure();
+        tilt_changed = tilt_changed || before != tilt_failure();
     }
 
     bool tilt_failure() const { return roll_failure.get_state() || pitch_failure.get_state(); }
@@ -348,6 +349,7 @@ struct Px4FlightSupervisor::State {
         flags.manual_control_signal_lost = !manual_control_seen
             || now - manual_control_time > to_usec(config.manual_control_loss_timeout_sec);
         flags.fd_critical_failure = tilt_failure();
+        tilt_changed = false;
     }
 
     FlightModeReason reason() const
@@ -409,7 +411,7 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
         s.manual_control_time = now;
         s.manual_control_seen = true;
     }
-    const bool tilt_changed = s.update_tilt(config_, input);
+    s.update_tilt(config_, input);
 
     if (!s.started) {
         s.update_motor_failure(config_, input);
@@ -438,7 +440,7 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
 
     // Commander::run: the health checks follow, at their interval or at once after a change.
     if (now >= s.last_flags_update + kFlagsInterval || s.action != previous || s.armed != input.armed
-        || tilt_changed) {
+        || s.tilt_changed) {
         s.update_motor_failure(config_, input);
         s.update_flags(config_, status, now);
         s.last_flags_update = now;
