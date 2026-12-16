@@ -405,6 +405,21 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
         optional("FD_FAIL_P", supervisor.max_pitch_deg);
         optional("FD_FAIL_R_TTRI", supervisor.max_roll_time_sec);
         optional("FD_FAIL_P_TTRI", supervisor.max_pitch_time_sec);
+        const auto optional_enum = [&text](const char* key, int& value, int max) {
+            if (has_key(text, key)) {
+                const double number = extract_number(text, key);
+                if (number < 0 || number > max || std::trunc(number) != number) {
+                    throw std::invalid_argument(std::string(key) + " must be an integer between 0 and " + std::to_string(max));
+                }
+                value = static_cast<int>(number);
+            }
+        };
+        optional_enum("FD_ACT_EN", supervisor.actuator_failure_enabled, 1);
+        optional("MOTFAIL_C2T", supervisor.motor_current_per_thrust);
+        optional("MOTFAIL_TIME", supervisor.motor_failure_time_sec);
+        optional("MOTFAIL_LOW_OFF", supervisor.motor_current_low_offset_a);
+        optional("MOTFAIL_HIGH_OFF", supervisor.motor_current_high_offset_a);
+        optional_enum("COM_ACT_FAIL_ACT", supervisor.actuator_failure_action, 4);
     }
 
     config.rate_control.gains.roll.p = extract_number(text, "MC_ROLLRATE_P");

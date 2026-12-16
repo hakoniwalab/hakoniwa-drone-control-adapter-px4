@@ -24,6 +24,12 @@ struct Px4FlightSupervisorConfig {
     double max_pitch_deg{60.0};                  // FD_FAIL_P (0: not checked)
     double max_roll_time_sec{0.3};               // FD_FAIL_R_TTRI
     double max_pitch_time_sec{0.3};              // FD_FAIL_P_TTRI
+    int actuator_failure_enabled{0};            // FD_ACT_EN
+    float motor_current_per_thrust{35.0f};       // MOTFAIL_C2T, A at full thrust
+    float motor_failure_time_sec{1.0f};          // MOTFAIL_TIME
+    float motor_current_low_offset_a{10.0f};     // MOTFAIL_LOW_OFF
+    float motor_current_high_offset_a{10.0f};    // MOTFAIL_HIGH_OFF
+    int actuator_failure_action{0};             // COM_ACT_FAIL_ACT (warn, hold, land, return, terminate)
 };
 
 // What PX4's estimator publishes and Commander checks, beyond EkfEstimatedState.
@@ -47,6 +53,8 @@ struct Px4EstimatorStatus {
  *   call in between returns the last decision.
  * - PX4 takes no action on the estimator's innovation test ratios in flight:
  *   FlightModeReason::EstimateInconsistent is never returned.
+ * - With FD_ACT_EN, EscChecks::checkMotorStatus checks current. ESC timeouts, error
+ *   bits and ESC arming status are outside this implementation.
  * - Not reproduced: the pilot taking over with the sticks, and PX4's Disarm action, which is returned
  *   as Terminate (native_mode "DISARM").
  */
@@ -65,7 +73,7 @@ public:
 
     void reset() override;
 
-    // Throws std::invalid_argument when time_usec goes back (call reset() first).
+    // Throws std::invalid_argument for backwards time or FD_ACT_EN without valid motor current.
     FlightSupervisorOutput update(const FlightSupervisorInput& input) override;
 
 private:

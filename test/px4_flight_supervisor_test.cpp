@@ -19,16 +19,19 @@ void require(bool condition, const char* message)
     }
 }
 
-// One vehicle, stepped at 4 ms. Starts disarmed with a good estimate, then arms.
+// Starts disarmed with a good estimate, then arms.
 struct Vehicle {
     Px4EstimatorStatus status{};
     FlightSupervisorInput input{};
     FlightSupervisorOutput output{};
     bool imu_running{true};
     Px4FlightSupervisor supervisor;
+    const std::uint64_t step_usec;
 
-    explicit Vehicle(const Px4FlightSupervisorConfig& config = {}, bool manual_control = true)
+    explicit Vehicle(const Px4FlightSupervisorConfig& config = {}, bool manual_control = true,
+                     std::uint64_t interval_usec = 4000)
         : supervisor(config, [this] { return status; })
+        , step_usec(interval_usec)
     {
         status.attitude_valid = true;
         status.horizontal_position_valid = true;
@@ -37,6 +40,12 @@ struct Vehicle {
         status.global_position_valid = true;
         status.horizontal_position_error_m = 0.5;
         input.manual_control_available = manual_control;
+        input.motor_count = 4;
+        for (std::size_t i = 0; i < input.motor_count; ++i) {
+            input.motors[i].current_valid = true;
+            input.motors[i].current_a = 17.5;  // MOTFAIL_C2T = 35 A, command = 0.5
+            input.motors[i].command = 0.5;
+        }
         run(2.0);
         input.armed = true;
         input.in_air = true;
@@ -50,7 +59,7 @@ struct Vehicle {
 
     void step()
     {
-        input.time_usec += 4000;
+        input.time_usec += step_usec;
         if (imu_running) {
             status.imu_time_usec = input.time_usec;
         }
@@ -59,7 +68,7 @@ struct Vehicle {
 
     void run(double seconds)
     {
-        for (int i = 0; i < static_cast<int>(std::lround(seconds / 0.004)); ++i) {
+        for (int i = 0; i < static_cast<int>(std::lround(seconds * 1e6 / step_usec)); ++i) {
             step();
         }
     }
@@ -233,6 +242,80 @@ void vehicles_keep_their_own_parameters()
     require(b.output.active_mode == ActiveFlightMode::Normal, "the second vehicle must go on");
 }
 
+void motor_current_checks()
+{
+    Vehicle disabled;
+    disabled.input.motors[0].current_a = 0.0;
+    disabled.run(2.0);
+    require(disabled.output.reason == FlightModeReason::None, "FD_ACT_EN defaults to off");
+
+    Px4FlightSupervisorConfig config{};
+    config.actuator_failure_enabled = 1;
+    Vehicle v(config, true, 10000);
+    v.input.motors[1].current_a = 0.0;
+    v.run(0.8);
+    require(v.output.reason == FlightModeReason::None, "undercurrent must wait for MOTFAIL_TIME");
+    v.input.motors[1].current_a = 17.5;
+    v.run(0.3);
+    require(v.output.reason == FlightModeReason::None, "a short dip must clear the pending failure");
+    const double start = v.now();
+    v.input.motors[1].current_a = 0.0;
+    while (v.output.reason == FlightModeReason::None && v.now() - start < 1.2) {
+        v.step();
+    }
+    require(v.now() - start >= 1.0 && v.now() - start <= 1.12, "detection must follow the 1 s hysteresis and Commander cadence");
+    require(v.output.warning && is(v.output, ActiveFlightMode::Normal, FlightModeReason::MotorFailure, "AUTO_LOITER"),
+        "the default actuator action must warn");
+    v.input.motors[1].current_a = 17.5;
+    v.run(1.5);
+    require(v.output.warning, "a detected failure must remain after recovery while armed");
+    v.input.armed = false;
+    v.input.in_air = false;
+    v.run(0.3);
+    require(v.output.reason == FlightModeReason::None, "disarming must clear the warning");
+    v.input.armed = true;
+    v.run(1.5);
+    require(v.output.reason == FlightModeReason::None, "rearming with healthy current must not warn");
+    v.input.motors[2].current_a = 30.0;
+    v.run(1.2);
+    require(v.output.reason == FlightModeReason::MotorFailure, "overcurrent must warn");
+}
+
+void motor_checks_wait_for_current_per_motor()
+{
+    Px4FlightSupervisorConfig config{};
+    config.actuator_failure_enabled = 1;
+    Vehicle v(config);
+    v.supervisor.reset();
+    v.input.motors[0].current_a = 0.0;
+    v.run(2.0);
+    require(v.output.reason == FlightModeReason::None, "a motor needs its own positive current sample before checking");
+    v.input.motors[0].current_a = 17.5;
+    v.run(0.2);
+    v.input.motors[0].current_a = 0.0;
+    v.run(1.2);
+    require(v.output.reason == FlightModeReason::MotorFailure, "the check must start after current is seen");
+}
+
+void motor_failure_actions()
+{
+    const ActiveFlightMode modes[] = {ActiveFlightMode::Normal, ActiveFlightMode::Hold,
+        ActiveFlightMode::Land, ActiveFlightMode::ReturnHome, ActiveFlightMode::Terminate};
+    const char* names[] = {"AUTO_LOITER", "AUTO_LOITER", "AUTO_LAND", "AUTO_RTL", "TERMINATION"};
+    for (int action = 0; action <= 4; ++action) {
+        Px4FlightSupervisorConfig config{};
+        config.actuator_failure_enabled = 1;
+        config.actuator_failure_action = action;
+        config.failsafe_action_delay_sec = 0.0;
+        Vehicle v(config, true, 10000);
+        v.input.motors[0].current_a = 0.0;
+        v.run(1.2);
+        require(is(v.output, modes[action], FlightModeReason::MotorFailure, names[action]),
+            "COM_ACT_FAIL_ACT must select the PX4 mode and motor reason");
+        require(v.output.warning == (action == 0), "only action 0 must set the warning flag");
+    }
+}
+
 template <class F>
 bool throws_invalid(F f)
 {
@@ -258,6 +341,20 @@ void invalid_use()
     Vehicle v;
     v.input.time_usec -= 8000;
     require(throws_invalid([&] { v.supervisor.update(v.input); }), "time must not go back");
+
+    Px4FlightSupervisorConfig motor_check{};
+    motor_check.actuator_failure_enabled = 1;
+    Px4FlightSupervisor motor_supervisor(motor_check, status);
+    FlightSupervisorInput input{};
+    input.motor_count = 2;
+    input.motors[0].current_valid = true;
+    try {
+        motor_supervisor.update(input);
+        require(false, "the first update must reject missing current even while disarmed");
+    } catch (const std::invalid_argument& e) {
+        require(std::strstr(e.what(), "motor 2") && std::strstr(e.what(), "current") && std::strstr(e.what(), "battery"),
+            "the error must name the motor, the missing current and the battery model");
+    }
 }
 
 }  // namespace
@@ -273,6 +370,9 @@ int main()
     excessive_tilt();
     sensors_stopped();
     vehicles_keep_their_own_parameters();
+    motor_current_checks();
+    motor_checks_wait_for_current_per_motor();
+    motor_failure_actions();
     invalid_use();
     std::cout << "px4_flight_supervisor_test: PASS" << std::endl;
     return EXIT_SUCCESS;

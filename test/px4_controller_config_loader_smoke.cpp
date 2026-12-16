@@ -331,6 +331,12 @@ int main()
     const auto supervisor_defaults = loader.load_from_text(sample_config_text()).flight_supervisor;
     require(supervisor_defaults.manual_control_loss_action == 2, "NAV_RCL_ACT must default to PX4's 2");
     require(nearly_equal(supervisor_defaults.failsafe_action_delay_sec, 5.0), "COM_FAIL_ACT_T must default to 5");
+    require(supervisor_defaults.actuator_failure_enabled == 0, "FD_ACT_EN must default to 0");
+    require(supervisor_defaults.actuator_failure_action == 0, "COM_ACT_FAIL_ACT must default to 0");
+    require(supervisor_defaults.motor_current_per_thrust == 35.0f, "MOTFAIL_C2T must default to 35");
+    require(supervisor_defaults.motor_failure_time_sec == 1.0f, "MOTFAIL_TIME must default to 1");
+    require(supervisor_defaults.motor_current_low_offset_a == 10.0f, "MOTFAIL_LOW_OFF must default to 10");
+    require(supervisor_defaults.motor_current_high_offset_a == 10.0f, "MOTFAIL_HIGH_OFF must default to 10");
     auto explicit_supervisor = sample_config_text();
     replace_once(explicit_supervisor, position_marker,
         position_marker
@@ -344,7 +350,13 @@ int main()
           "      \"FD_FAIL_R\": 50.0,\n"
           "      \"FD_FAIL_P\": 45.0,\n"
           "      \"FD_FAIL_R_TTRI\": 0.4,\n"
-          "      \"FD_FAIL_P_TTRI\": 0.2,\n");
+          "      \"FD_FAIL_P_TTRI\": 0.2,\n"
+          "      \"FD_ACT_EN\": 1,\n"
+          "      \"MOTFAIL_C2T\": 21.5,\n"
+          "      \"MOTFAIL_TIME\": 0.75,\n"
+          "      \"MOTFAIL_LOW_OFF\": 2.5,\n"
+          "      \"MOTFAIL_HIGH_OFF\": 3.5,\n"
+          "      \"COM_ACT_FAIL_ACT\": 2,\n");
     const auto supervisor = loader.load_from_text(explicit_supervisor).flight_supervisor;
     require(supervisor.manual_control_loss_action == 3, "NAV_RCL_ACT not loaded");
     require(supervisor.manual_control_loss_exceptions == 2, "COM_RCL_EXCEPT not loaded");
@@ -357,6 +369,12 @@ int main()
     require(nearly_equal(supervisor.max_pitch_deg, 45.0), "FD_FAIL_P not loaded");
     require(nearly_equal(supervisor.max_roll_time_sec, 0.4), "FD_FAIL_R_TTRI not loaded");
     require(nearly_equal(supervisor.max_pitch_time_sec, 0.2), "FD_FAIL_P_TTRI not loaded");
+    require(supervisor.actuator_failure_enabled == 1, "FD_ACT_EN not loaded");
+    require(supervisor.motor_current_per_thrust == 21.5f, "MOTFAIL_C2T not loaded");
+    require(supervisor.motor_failure_time_sec == 0.75f, "MOTFAIL_TIME not loaded");
+    require(supervisor.motor_current_low_offset_a == 2.5f, "MOTFAIL_LOW_OFF not loaded");
+    require(supervisor.motor_current_high_offset_a == 3.5f, "MOTFAIL_HIGH_OFF not loaded");
+    require(supervisor.actuator_failure_action == 2, "COM_ACT_FAIL_ACT not loaded");
 
     std::cout << "loader smoke test passed" << std::endl;
     return EXIT_SUCCESS;

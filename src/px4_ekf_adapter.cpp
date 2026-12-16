@@ -41,6 +41,9 @@ void apply_px4_parameter_defaults(::parameters& params)
     params.ekf2_req_vdrift = 0.2f;     // EKF2_REQ_VDRIFT
     params.ekf2_mag_check = 1;         // EKF2_MAG_CHECK
     params.ekf2_gyr_b_lim = 0.15f;     // EKF2_GYR_B_LIM (library 0.4)
+    params.ekf2_rng_sfe = 0.05f;      // EKF2_RNG_SFE (library 0)
+    params.ekf2_rng_fog = 3.0f;       // EKF2_RNG_FOG (library 0)
+    params.ekf2_min_rng = 0.01f;      // EKF2_MIN_RNG (library 0.1)
 }
 
 void Px4EkfAdapter::reset()
@@ -120,18 +123,42 @@ void Px4EkfAdapter::set_vehicle_at_rest(bool at_rest)
     ekf_->set_vehicle_at_rest(at_rest);
 }
 
+static void apply_range_parameters(::parameters& params, const EkfAdapterConfig::Px4EkfParams& config)
+{
+    const auto apply = [](float& param, const std::optional<double>& value) {
+        if (value) {
+            param = static_cast<float>(*value);
+        }
+    };
+    if (config.ekf2_rng_ctrl) {
+        params.ekf2_rng_ctrl = *config.ekf2_rng_ctrl;
+    }
+    apply(params.ekf2_rng_delay, config.ekf2_rng_delay);
+    apply(params.ekf2_rng_noise, config.ekf2_rng_noise);
+    apply(params.ekf2_rng_gate, config.ekf2_rng_gate);
+    apply(params.ekf2_rng_qlty_t, config.ekf2_rng_qlty_t);
+    apply(params.ekf2_rng_k_gate, config.ekf2_rng_k_gate);
+    apply(params.ekf2_rng_sfe, config.ekf2_rng_sfe);
+    apply(params.ekf2_rng_a_hmax, config.ekf2_rng_a_hmax);
+    apply(params.ekf2_rng_a_vmax, config.ekf2_rng_a_vmax);
+    apply(params.rng_pos_body(0), config.ekf2_rng_pos_x);
+    apply(params.rng_pos_body(1), config.ekf2_rng_pos_y);
+    apply(params.rng_pos_body(2), config.ekf2_rng_pos_z);
+    apply(params.ekf2_rng_fog, config.ekf2_rng_fog);
+}
+
 void Px4EkfAdapter::ensure_initialized(std::uint64_t time_usec)
 {
     if (initialized_) {
         return;
     }
 
-    if (gps_delay_ms_ > 0.0 || baro_delay_ms_ > 0.0) {
-        // EKF2 sizes its buffers for the largest delay (EKF2.cpp); 110 ms is PX4's default.
-        auto* params = ekf_->getParamHandle();
-        params->ekf2_delay_max = static_cast<float>(
-            std::max({static_cast<double>(params->ekf2_delay_max), gps_delay_ms_, baro_delay_ms_}));
-    }
+    auto* params = ekf_->getParamHandle();
+    apply_range_parameters(*params, config_.px4_params);
+    // EKF2 sizes its buffers for the largest configured sensor delay.
+    params->ekf2_delay_max = static_cast<float>(std::max({
+        static_cast<double>(params->ekf2_delay_max), gps_delay_ms_, baro_delay_ms_,
+        static_cast<double>(params->ekf2_rng_delay)}));
     ekf_->init(time_usec);
     apply_sensor_policy();
     ekf_->set_in_air_status(false);
@@ -365,6 +392,19 @@ void Px4EkfAdapter::push_gps(const EkfHilGpsInput& exact_input)
     ekf_->setGpsData(gps);
 }
 
+void Px4EkfAdapter::push_range(const EkfRangeInput& input)
+{
+    ensure_initialized(input.time_usec);
+    ekf_->getFusionControlHandle()->rng.enabled = true;
+    ekf_->set_rangefinder_limits(
+        static_cast<float>(input.min_distance_m), static_cast<float>(input.max_distance_m));
+    estimator::sensor::rangeSample sample{};
+    sample.time_us = input.time_usec;
+    sample.rng = static_cast<float>(input.distance_m);
+    sample.quality = static_cast<std::int8_t>(input.quality_percent);
+    ekf_->setRangeData(sample);
+}
+
 void Px4EkfAdapter::update()
 {
     if (!initialized_) {
@@ -421,6 +461,9 @@ EkfEstimatedState Px4EkfAdapter::get_estimated_state() const
     state.gnss_pos_fused = control_flags.gnss_pos;
     state.gnss_vel_fused = control_flags.gnss_vel;
     state.gps_hgt_fused = control_flags.gps_hgt;
+    if (ekf_->getFusionControlHandle()->rng.enabled) {
+        state.range_hgt_fused = control_flags.rng_hgt;
+    }
 
     state.horizontal_velocity_innovation_test_ratio =
         static_cast<double>(ekf_->getHorizontalVelocityInnovationTestRatio());

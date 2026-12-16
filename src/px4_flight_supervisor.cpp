@@ -1,6 +1,7 @@
 #include "hakoniwa/drone/control_adapter/px4_flight_supervisor.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <stdexcept>
@@ -25,6 +26,7 @@ constexpr hrt_abstime kFailsafeInterval = 10_ms;   // Commander::COMMANDER_MONIT
 constexpr hrt_abstime kFlagsInterval = 100_ms;     // Commander::run, _last_health_and_arming_check
 constexpr hrt_abstime kEstimateTimeout = 1_s;      // EstimatorChecks: attitude, position, angular velocity
 constexpr hrt_abstime kPositionProbation = 1_s;    // EstimatorChecks::checkPosVelValidity
+constexpr std::size_t kMaxEscCount = 12;           // EscStatus::CONNECTED_ESC_MAX
 
 hrt_abstime to_usec(double seconds)
 {
@@ -54,6 +56,18 @@ void validate(const Px4FlightSupervisorConfig& config)
     not_negative(config.max_roll_time_sec, "FD_FAIL_R_TTRI");
     not_negative(config.max_pitch_time_sec, "FD_FAIL_P_TTRI");
     require(std::isfinite(config.position_error_limit_m), "COM_POS_FS_EPH must be a number");
+    require(config.actuator_failure_enabled == 0 || config.actuator_failure_enabled == 1,
+        "FD_ACT_EN must be 0 or 1");
+    require(config.actuator_failure_action >= 0 && config.actuator_failure_action <= 4,
+        "COM_ACT_FAIL_ACT must be between 0 and 4");
+    require(config.motor_current_per_thrust >= 0.0f && config.motor_current_per_thrust <= 50.0f,
+        "MOTFAIL_C2T must be between 0 and 50 A");
+    require(config.motor_failure_time_sec >= 0.01f && config.motor_failure_time_sec <= 10.0f,
+        "MOTFAIL_TIME must be between 0.01 and 10 s");
+    require(config.motor_current_low_offset_a >= 0.0f && config.motor_current_low_offset_a <= 30.0f,
+        "MOTFAIL_LOW_OFF must be between 0 and 30 A");
+    require(config.motor_current_high_offset_a >= 0.0f && config.motor_current_high_offset_a <= 30.0f,
+        "MOTFAIL_HIGH_OFF must be between 0 and 30 A");
 }
 
 // The parameters Failsafe reads, PX4's defaults except the configured ones.
@@ -69,7 +83,7 @@ void stage_failsafe_params(const Px4FlightSupervisorConfig& config)
     stage_param(p::GF_ACTION, 2);
     stage_param(p::COM_SPOOLUP_TIME, config.spoolup_sec);
     stage_param(p::CBRK_FLIGHTTERM, config.flight_termination_breaker);
-    stage_param(p::COM_ACT_FAIL_ACT, 0);
+    stage_param(p::COM_ACT_FAIL_ACT, config.actuator_failure_action);
     stage_param(p::COM_LOW_BAT_ACT, 0);
     stage_param(p::COM_OBL_RC_ACT, 0);
     stage_param(p::COM_QC_ACT, 0);
@@ -169,6 +183,12 @@ struct PositionValidity {
     }
 };
 
+struct MotorCurrentCheck {
+    bool reported_current{false};
+    systemlib::Hysteresis undercurrent{false};
+    systemlib::Hysteresis overcurrent{false};
+};
+
 }  // namespace
 
 struct Px4FlightSupervisor::State {
@@ -176,6 +196,7 @@ struct Px4FlightSupervisor::State {
     failsafe_flags_s flags{};
     systemlib::Hysteresis roll_failure{false};
     systemlib::Hysteresis pitch_failure{false};
+    std::array<MotorCurrentCheck, kMaxEscCount> motor_checks{};
 
     PositionValidity local_position;
     PositionValidity local_position_relaxed;
@@ -237,6 +258,57 @@ struct Px4FlightSupervisor::State {
 
     bool tilt_failure() const { return roll_failure.get_state() || pitch_failure.get_state(); }
 
+    // EscChecks::checkMotorStatus, with the motor and ESC reports already in actuator order.
+    void update_motor_failure(const Px4FlightSupervisorConfig& config, const FlightSupervisorInput& input)
+    {
+        if (!config.actuator_failure_enabled) {
+            return;
+        }
+        require(input.motor_count > 0 && input.motor_count <= motor_checks.size(),
+            "FD_ACT_EN requires 1 to 12 allocated motors with ESC current");
+        for (std::size_t i = 0; i < input.motor_count; ++i) {
+            if (!input.motors[i].current_valid || !std::isfinite(static_cast<float>(input.motors[i].current_a))) {
+                throw std::invalid_argument("PX4 flight supervisor: motor " + std::to_string(i + 1)
+                    + " is missing valid current for FD_ACT_EN (requires a battery model)");
+            }
+        }
+
+        flags.fd_motor_failure = false;
+        if (!input.armed) {
+            for (auto& check : motor_checks) {
+                check.undercurrent.set_state_and_update(false, input.time_usec);
+                check.overcurrent.set_state_and_update(false, input.time_usec);
+            }
+            return;
+        }
+        const auto duration = static_cast<hrt_abstime>(config.motor_failure_time_sec * 1_s);
+        for (std::size_t i = 0; i < input.motor_count; ++i) {
+            auto& check = motor_checks[i];
+            const auto& motor = input.motors[i];
+            const float current = static_cast<float>(motor.current_a);
+            check.reported_current = check.reported_current || current > FLT_EPSILON;
+            if (!check.reported_current) {
+                continue;
+            }
+
+            const float command = static_cast<float>(motor.command);
+            const float thrust = std::isfinite(command) ? std::fabs(command) : 0.0f;
+            const float expected_current = thrust * config.motor_current_per_thrust;
+            check.undercurrent.set_hysteresis_time_from(false, duration);
+            check.overcurrent.set_hysteresis_time_from(false, duration);
+            if (!check.undercurrent.get_state()) {
+                check.undercurrent.set_state_and_update(
+                    current < expected_current - config.motor_current_low_offset_a, input.time_usec);
+            }
+            if (!check.overcurrent.get_state()) {
+                check.overcurrent.set_state_and_update(
+                    current > expected_current + config.motor_current_high_offset_a, input.time_usec);
+            }
+            flags.fd_motor_failure = flags.fd_motor_failure
+                || check.undercurrent.get_state() || check.overcurrent.get_state();
+        }
+    }
+
     // EstimatorChecks::setModeRequirementFlags, RcAndDataLinkChecks, HomePositionChecks.
     void update_flags(const Px4FlightSupervisorConfig& config, const Px4EstimatorStatus& status, hrt_abstime now)
     {
@@ -289,6 +361,9 @@ struct Px4FlightSupervisor::State {
         if (flags.fd_critical_failure) {
             return FlightModeReason::ExcessiveTilt;
         }
+        if (flags.fd_motor_failure) {
+            return FlightModeReason::MotorFailure;
+        }
         if (flags.local_position_invalid || flags.global_position_invalid) {
             return FlightModeReason::PositionInvalid;
         }
@@ -337,6 +412,7 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
     const bool tilt_changed = s.update_tilt(config_, input);
 
     if (!s.started) {
+        s.update_motor_failure(config_, input);
         s.update_flags(config_, status, now);
         s.last_flags_update = now;
     }
@@ -363,6 +439,7 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
     // Commander::run: the health checks follow, at their interval or at once after a change.
     if (now >= s.last_flags_update + kFlagsInterval || s.action != previous || s.armed != input.armed
         || tilt_changed) {
+        s.update_motor_failure(config_, input);
         s.update_flags(config_, status, now);
         s.last_flags_update = now;
     }

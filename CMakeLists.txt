@@ -64,6 +64,7 @@ add_library(hakoniwa_drone_control_adapter_px4 STATIC
     ${PX4_ROOT}/src/modules/ekf2/EKF/ekf_helper.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/estimator_interface.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/height_control.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/terrain_control.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/velocity_fusion.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/position_fusion.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/yaw_fusion.cpp
@@ -78,6 +79,10 @@ add_library(hakoniwa_drone_control_adapter_px4 STATIC
     ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/gnss/gps_control.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_control.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_fusion.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/range_finder_consistency_check.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_control.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_fusion.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/sensor_range_finder.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/yaw_estimator/EKFGSF_yaw.cpp
 )
 
@@ -149,12 +154,15 @@ target_compile_features(hakoniwa_drone_control_adapter_px4
         cxx_std_17
 )
 
-target_compile_definitions(hakoniwa_drone_control_adapter_px4
-    PRIVATE
-        CONFIG_EKF2_GNSS=1
-        CONFIG_EKF2_BAROMETER=1
-        CONFIG_EKF2_MAGNETOMETER=1
+# Keep EKF headers and compiled EKF sources on the same layout.
+set(px4_ekf_definitions
+    CONFIG_EKF2_GNSS=1
+    CONFIG_EKF2_BAROMETER=1
+    CONFIG_EKF2_MAGNETOMETER=1
+    CONFIG_EKF2_RANGE_FINDER=1
+    CONFIG_EKF2_TERRAIN=1
 )
+target_compile_definitions(hakoniwa_drone_control_adapter_px4 PRIVATE ${px4_ekf_definitions})
 if(HAKO_ENABLE_GOTO_SPEED_LIMIT)
     target_compile_definitions(hakoniwa_drone_control_adapter_px4
         PUBLIC HAKO_ENABLE_GOTO_SPEED_LIMIT)
@@ -590,9 +598,7 @@ target_include_directories(${ekf_default_test} PRIVATE
     ${PX4_ROOT}/src/modules/ekf2/EKF/python
 )
 target_compile_definitions(${ekf_default_test} PRIVATE
-    CONFIG_EKF2_GNSS=1
-    CONFIG_EKF2_BAROMETER=1
-    CONFIG_EKF2_MAGNETOMETER=1
+    ${px4_ekf_definitions}
     EXPECT_PX4_EKF_DEFAULTS
 )
 target_link_libraries(${ekf_default_test} PRIVATE hakoniwa_drone_control_adapter_px4)
@@ -609,9 +615,7 @@ if(HAKO_ENABLE_SENSOR_MODEL_V2)
         ${PX4_ROOT}/src/modules/ekf2/EKF
         ${PX4_ROOT}/src/modules/ekf2/EKF/python)
     target_compile_definitions(px4_sensor_model_v2_smoke PRIVATE
-        CONFIG_EKF2_GNSS=1
-        CONFIG_EKF2_BAROMETER=1
-        CONFIG_EKF2_MAGNETOMETER=1)
+        ${px4_ekf_definitions})
     target_link_libraries(px4_sensor_model_v2_smoke PRIVATE
         hakoniwa_drone_control_adapter_px4)
     add_test(NAME px4_sensor_model_v2_smoke COMMAND px4_sensor_model_v2_smoke)
@@ -624,3 +628,7 @@ if(HAKO_ENABLE_SENSOR_MODEL_V2)
         hakoniwa_drone_control_adapter_px4)
     add_test(NAME px4_sensor_model_v2_ekf_smoke COMMAND px4_sensor_model_v2_ekf_smoke)
 endif()
+
+add_executable(px4_ekf_range_smoke test/px4_ekf_range_smoke.cpp)
+target_link_libraries(px4_ekf_range_smoke PRIVATE hakoniwa_drone_control_adapter_px4)
+add_test(NAME px4_ekf_range_smoke COMMAND px4_ekf_range_smoke)

@@ -28,6 +28,8 @@ public:
     void update() override;
 
     EkfEstimatedState get_estimated_state() const override;
+    bool supports_range() const override { return true; }
+    void push_range(const EkfRangeInput& input) override;
 
     // For Px4FlightSupervisor: the validity and accuracy as EKF2 publishes them.
     Px4EstimatorStatus get_estimator_status() const;
