@@ -29,6 +29,8 @@ struct Result {
     double max_fault_height_change_m{0.0};
     bool range_at_16_sec{false};
     bool range_at_end{false};
+    bool ground_distance_published{false};
+    std::optional<double> ground_distance_at_end_m{};
 };
 
 Result simulate(const RunConfig& run)
@@ -104,6 +106,8 @@ Result simulate(const RunConfig& run)
         }
         result.final_height_m = ground_z - z;
         result.range_at_end = state.range_hgt_fused.value_or(false);
+        result.ground_distance_at_end_m = ekf.get_estimator_status().distance_to_ground_m;
+        result.ground_distance_published |= result.ground_distance_at_end_m.has_value();
     }
     return result;
 }
@@ -130,8 +134,14 @@ int main()
     const auto with_range = simulate(baro_comparison);
     require(!baro_only.range_at_end && baro_only.final_height_m > 5.0,
             "without a range sensor the 3 m barometer offset must affect the estimate");
+    require(!baro_only.ground_distance_published, "the EKF must not publish ground distance without range samples");
     require(with_range.range_at_end && std::abs(with_range.final_height_m - 3.0) < 0.4,
             "range aiding must keep the estimate near 3 m with a biased barometer");
+    // A range height reference can fuse height without validating terrain. Use the default
+    // height reference to exercise PX4's separate terrain estimate.
+    const auto terrain = simulate(RunConfig{});
+    require(terrain.ground_distance_at_end_m && std::abs(*terrain.ground_distance_at_end_m - 3.0) < 0.05,
+            "the EKF must publish the valid estimated ground distance");
 
     RunConfig defaults{};
     defaults.target_height_m = 10.0;

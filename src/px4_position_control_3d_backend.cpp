@@ -144,6 +144,7 @@ struct Px4PositionControl3DBackend::TrajectoryState {
     bool direct_landing{false};
     double land_velocity{0.0};
     double land_acceleration{0.0};
+    std::optional<double> distance_to_ground_m{};
     Px4EstimatorReset reset{};
     Px4EstimatorReset control_reset{};
     Px4EstimatorReset task_reset{};
@@ -257,6 +258,7 @@ void Px4PositionControl3DBackend::reset()
     trajectory_->direct_landing = false;
     trajectory_->land_velocity = 0.0;
     trajectory_->land_acceleration = 0.0;
+    trajectory_->distance_to_ground_m.reset();
     trajectory_->reset = {};
     trajectory_->control_reset = {};
     trajectory_->task_reset = {};
@@ -277,6 +279,11 @@ void Px4PositionControl3DBackend::set_estimator_reset(const Px4EstimatorReset& r
     }
     tr.reset = reset;
     tr.reset_tracking = true;
+}
+
+void Px4PositionControl3DBackend::set_distance_to_ground(std::optional<double> distance_m)
+{
+    trajectory_->distance_to_ground_m = distance_m && std::isfinite(*distance_m) ? distance_m : std::nullopt;
 }
 
 void Px4PositionControl3DBackend::set_waypoint_heading(bool enabled)
@@ -651,7 +658,8 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         smoothing.setMaxVelocityZ(f64(cfg.velocity_down_mps));
     }
     if (trajectory.takeoff_active && trajectory.unsmoothed_velocity_z < 0.f
-        && trajectory.takeoff_ground_z - position(2) < f64(cfg.land_alt1_m)) {
+        && f64(trajectory.distance_to_ground_m.value_or(trajectory.takeoff_ground_z - position(2)))
+            < f64(cfg.land_alt1_m)) {
         // FlightTaskAuto::_updateTrajConstraints for a takeoff below MPC_LAND_ALT1.
         smoothing.setMaxVelocityZ(f64(cfg.takeoff_speed_mps));
         smoothing.setMaxAccelerationZ(std::fmin(f64(cfg.acceleration_up_mps2),
@@ -710,8 +718,11 @@ double Px4PositionControl3DBackend::landing_speed(double position_z) const
 {
     const auto& tr = *trajectory_;
     const auto& cfg = config_.trajectory;
+    if (tr.distance_to_ground_m && *tr.distance_to_ground_m <= cfg.land_alt3_m) {
+        return cfg.land_crawl_speed_mps;
+    }
     const double ground_z = (tr.takeoff_state >= 0) ? static_cast<double>(tr.takeoff_ground_z) : 0.0;
-    const double h = ground_z - position_z;
+    const double h = tr.distance_to_ground_m.value_or(ground_z - position_z);
     const double t = (cfg.land_alt1_m > cfg.land_alt2_m)
         ? std::clamp((h - cfg.land_alt2_m) / (cfg.land_alt1_m - cfg.land_alt2_m), 0.0, 1.0)
         : (h > cfg.land_alt2_m ? 1.0 : 0.0);

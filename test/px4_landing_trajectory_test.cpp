@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string_view>
 #include <utility>
@@ -331,6 +332,118 @@ void profile_off()
     }
 }
 
+void no_ground_distance()
+{
+    auto cfg = config();
+    cfg.trajectory.takeoff_profile = true;
+    Px4PositionControl3DBackend untouched(cfg);
+    Px4PositionControl3DBackend unavailable(cfg);
+    PositionControl3DPositionInput input{};
+    input.target_position.z = -5.0;
+    input.target_yaw_rad = 0.3;
+    input.flight_phase = FlightPhase::Takeoff;
+    const auto same_bits = [](double a, double b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+    for (int step = 0; step < 1300; ++step) {
+        if (step == 650) {
+            request_landing(input, 0.0);
+        }
+        unavailable.set_distance_to_ground(std::nullopt);
+        const auto lhs = untouched.run_position(input, dt);
+        const auto rhs = unavailable.run_position(input, dt);
+        const auto lhs_thrust = thrust(lhs);
+        const auto rhs_thrust = thrust(rhs);
+        require(same_bits(lhs_thrust.x, rhs_thrust.x) && same_bits(lhs_thrust.y, rhs_thrust.y)
+                    && same_bits(lhs_thrust.z, rhs_thrust.z) && same_bits(lhs.thrust.body_z, rhs.thrust.body_z)
+                    && same_bits(lhs.target_attitude.w, rhs.target_attitude.w)
+                    && same_bits(lhs.target_attitude.x, rhs.target_attitude.x)
+                    && same_bits(lhs.target_attitude.y, rhs.target_attitude.y)
+                    && same_bits(lhs.target_attitude.z, rhs.target_attitude.z)
+                    && lhs.target_yaw_rate_rad_sec.has_value() == rhs.target_yaw_rate_rad_sec.has_value()
+                    && same_bits(lhs.target_yaw_rate_rad_sec.value_or(0.0), rhs.target_yaw_rate_rad_sec.value_or(0.0)),
+                "an absent ground distance must be bit-identical to leaving the setter unused");
+        advance(input, lhs, cfg.hover_thrust);
+    }
+}
+
+void ground_distance_landing()
+{
+    const auto cfg = config();
+    Px4PositionControl3DBackend backend(cfg);
+    auto input = airborne();
+    request_landing(input, 0.0);
+    const auto settle = [&](double speed, const char* message) {
+        for (int step = 0; step < 200; ++step) {
+            backend.run_position(input, dt);
+        }
+        require(std::abs(backend.smoothed_setpoint()->velocity.z - speed) < 1e-4, message);
+    };
+
+    backend.set_distance_to_ground(1.01);
+    settle(0.7, "a distance above the crawl threshold must select the ordinary landing speed");
+    backend.set_distance_to_ground(1.0);
+    settle(0.3, "the crawl threshold must be inclusive");
+    backend.set_distance_to_ground(0.5);
+    settle(0.3, "below the threshold the descent must continue at crawl speed");
+    input.state.position.z = -3.0;
+    backend.set_distance_to_ground(std::nullopt);
+    settle(0.7, "losing the ground distance must restore the altitude-based speed");
+    backend.set_distance_to_ground(NAN);
+    settle(0.7, "non-finite distances must be ignored");
+    backend.set_distance_to_ground(7.5);
+    const double midpoint_speed = (cfg.trajectory.land_speed_mps + cfg.trajectory.velocity_down_mps) / 2.0;
+    settle(midpoint_speed, "measured ground distance must set the interpolation independently of altitude");
+    backend.set_distance_to_ground(0.5);
+    backend.reset();
+    settle(0.7, "reset must discard the previous ground distance");
+}
+
+void ground_distance_transition()
+{
+    const auto cfg = config();
+    Px4PositionControl3DBackend backend(cfg);
+    auto input = airborne();
+    input.state.position.z = -1.6;
+    input.state.velocity.z = 0.7;
+    request_landing(input, 0.0);
+    double previous_acceleration = 0.0;
+    for (int step = 0; step < 400 && input.state.position.z < 0.0; ++step) {
+        backend.set_distance_to_ground(-input.state.position.z);
+        backend.run_position(input, dt);
+        const auto setpoint = backend.smoothed_setpoint().value();
+        require(std::abs(setpoint.acceleration.z) <= cfg.trajectory.acceleration_down_mps2 + 1e-5,
+                "landing through the crawl threshold must obey the acceleration limit");
+        require(std::abs(setpoint.acceleration.z - previous_acceleration) <= cfg.trajectory.jerk_mps3 * dt + 1e-5,
+                "landing through the crawl threshold must obey the jerk limit");
+        previous_acceleration = setpoint.acceleration.z;
+        input.state.position.z = setpoint.position.z;
+        input.state.velocity.z = setpoint.velocity.z;
+    }
+    require(input.state.position.z >= 0.0 && std::abs(input.state.velocity.z - 0.3) < 1e-4,
+            "the smoothed trajectory must reach the ground at crawl speed");
+}
+
+void ground_distance_takeoff()
+{
+    auto cfg = config();
+    cfg.trajectory.takeoff_profile = true;
+    Px4PositionControl3DBackend backend(cfg);
+    PositionControl3DPositionInput input{};
+    input.target_position.z = -30.0;
+    input.flight_phase = FlightPhase::Takeoff;
+    const auto climb_at = [&](double distance) {
+        backend.reset();
+        for (int step = 0; step < 700; ++step) {
+            backend.set_distance_to_ground(distance);
+            backend.run_position(input, dt);
+        }
+        return -backend.smoothed_setpoint()->velocity.z;
+    };
+    require(std::abs(climb_at(9.9) - cfg.trajectory.takeoff_speed_mps) < 1e-4,
+            "range below MPC_LAND_ALT1 must select the takeoff climb limit");
+    require(std::abs(climb_at(10.0) - cfg.trajectory.velocity_up_mps) < 1e-4,
+            "at MPC_LAND_ALT1 the limit must lift even when altitude above takeoff is still low");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -347,6 +460,10 @@ int main(int argc, char** argv)
              {"takeoff_landing_and_reset", takeoff_landing_and_reset},
              {"cold_landing", cold_landing},
              {"profile_off", profile_off},
+             {"no_ground_distance", no_ground_distance},
+             {"ground_distance_landing", ground_distance_landing},
+             {"ground_distance_transition", ground_distance_transition},
+             {"ground_distance_takeoff", ground_distance_takeoff},
          }) {
         if (test.first == name) {
             test.second();

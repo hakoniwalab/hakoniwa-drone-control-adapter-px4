@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 
 #include "hakoniwa/drone/control_adapter/flight_supervisor.hpp"
 #include "hakoniwa/drone/control_adapter/px4_estimator_reset.hpp"
@@ -44,6 +45,7 @@ struct Px4EstimatorStatus {
     bool global_position_valid{false};
     double horizontal_position_error_m{std::numeric_limits<double>::infinity()};  // eph
     Px4EstimatorReset reset{};
+    std::optional<double> distance_to_ground_m{};  // valid PX4 terrain estimate (dist_bottom)
 };
 
 /**

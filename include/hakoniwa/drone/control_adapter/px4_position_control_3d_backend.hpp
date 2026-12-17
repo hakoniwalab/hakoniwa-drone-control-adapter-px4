@@ -70,11 +70,14 @@ struct Px4PositionTrajectoryConfig {
     // the caller has sent a phase), and a Landing phase descends as FlightTaskAuto::_prepareLandSetpoints
     // (position_control.landing_profile 1; off: the landing target is tracked as any position target). The
     // speed is interpolated between MPC_LAND_SPEED at MPC_LAND_ALT2 and MPC_Z_V_AUTO_DN at MPC_LAND_ALT1 by the
-    // height above the takeoff point. With trajectory generation the landing uses the same smoothing
+    // distance to ground (or height above the takeoff point). A valid ground distance at or below
+    // MPC_LAND_ALT3 selects MPC_LAND_CRWL. With trajectory generation the landing uses the same smoothing
     // as automatic flight. Otherwise XY is held and the descent uses an independent ramp.
     bool landing_profile{false};
     double land_speed_mps{0.7};              // MPC_LAND_SPEED
     double land_alt2_m{5.0};                 // MPC_LAND_ALT2
+    double land_alt3_m{1.0};                 // MPC_LAND_ALT3
+    double land_crawl_speed_mps{0.3};        // MPC_LAND_CRWL
 };
 
 struct Px4PositionControl3DBackendConfig {
@@ -134,6 +137,8 @@ public:
 
     // PX4 automatic flight supplies each local-position sample's reset information before control.
     void set_estimator_reset(const Px4EstimatorReset& reset);
+    // Supply each local-position sample's terrain estimate, or nullopt when unavailable.
+    void set_distance_to_ground(std::optional<double> distance_m);
     void set_waypoint_heading(bool enabled);
     std::optional<Px4SmoothedSetpoint> smoothed_setpoint() const;
 

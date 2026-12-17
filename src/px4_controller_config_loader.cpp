@@ -344,6 +344,8 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
         trajectory.landing_profile = has_key(text, "landing_profile") && extract_number(text, "landing_profile") != 0.0;
         optional("MPC_LAND_SPEED", trajectory.land_speed_mps);
         optional("MPC_LAND_ALT2", trajectory.land_alt2_m);
+        optional("MPC_LAND_ALT3", trajectory.land_alt3_m);
+        optional("MPC_LAND_CRWL", trajectory.land_crawl_speed_mps);
         if (has_key(text, "MPC_TILTMAX_LND")) {
             trajectory.tilt_max_land_rad = extract_number(text, "MPC_TILTMAX_LND") * M_PI / 180.0;
         }

@@ -158,6 +158,10 @@ int main()
         "missing COM_SPOOLUP_TIME must keep PX4 default");
     require(nearly_equal(config.position_control.trajectory.land_alt1_m, 10.0),
         "missing MPC_LAND_ALT1 must keep PX4 default");
+    require(nearly_equal(config.position_control.trajectory.land_alt3_m, 1.0),
+        "missing MPC_LAND_ALT3 must keep PX4 default");
+    require(nearly_equal(config.position_control.trajectory.land_crawl_speed_mps, 0.3),
+        "missing MPC_LAND_CRWL must keep PX4 default");
     require(nearly_equal(config.position_control.trajectory.tilt_max_land_rad, 12.0 * M_PI / 180.0),
         "missing MPC_TILTMAX_LND must keep PX4 default and convert it to radians");
     require(config.sensor_data_types.imu == sensor_data_type::kExact,
@@ -298,6 +302,8 @@ int main()
           "      \"MPC_TKO_RAMP_T\": 2.5,\n"
           "      \"COM_SPOOLUP_TIME\": 0.8,\n"
           "      \"MPC_LAND_ALT1\": 7.0,\n"
+          "      \"MPC_LAND_ALT3\": 1.5,\n"
+          "      \"MPC_LAND_CRWL\": 0.2,\n"
           "      \"MPC_TILTMAX_LND\": 15.0,\n");
     const auto trajectory = loader.load_from_text(explicit_trajectory).position_control.trajectory;
     require(trajectory.enabled, "trajectory_generation must enable trajectory");
@@ -325,6 +331,8 @@ int main()
     require(nearly_equal(trajectory.takeoff_ramp_sec, 2.5), "MPC_TKO_RAMP_T not loaded");
     require(nearly_equal(trajectory.spoolup_sec, 0.8), "COM_SPOOLUP_TIME not loaded");
     require(nearly_equal(trajectory.land_alt1_m, 7.0), "MPC_LAND_ALT1 not loaded");
+    require(nearly_equal(trajectory.land_alt3_m, 1.5), "MPC_LAND_ALT3 not loaded");
+    require(nearly_equal(trajectory.land_crawl_speed_mps, 0.2), "MPC_LAND_CRWL not loaded");
     require(nearly_equal(trajectory.tilt_max_land_rad, 15.0 * M_PI / 180.0),
         "MPC_TILTMAX_LND must be converted to radians");
 

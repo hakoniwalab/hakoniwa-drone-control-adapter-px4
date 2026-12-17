@@ -488,6 +488,14 @@ Px4EstimatorStatus Px4EkfAdapter::get_estimator_status() const
     status.attitude_valid = ekf_->attitude_valid();
     status.horizontal_position_valid = ekf_->isLocalHorizontalPositionValid();
     status.altitude_valid = ekf_->isLocalVerticalPositionValid() || ekf_->isLocalVerticalVelocityValid();
+#if defined(CONFIG_EKF2_TERRAIN)
+    if (ekf_->isTerrainEstimateValid()) {
+        const float height = ekf_->getHagl();
+        if (std::isfinite(height)) {
+            status.distance_to_ground_m = std::max(height, 0.f);
+        }
+    }
+#endif
     status.global_position_published = ekf_->global_origin_valid() && ekf_->control_status_flags().yaw_align;
     status.global_position_valid = ekf_->isGlobalHorizontalPositionValid() && ekf_->isGlobalVerticalPositionValid();
     float eph = 0.f;

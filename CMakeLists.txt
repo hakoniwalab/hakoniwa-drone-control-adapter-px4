@@ -324,7 +324,8 @@ add_test(NAME px4_estimator_reset_test COMMAND px4_estimator_reset_test)
 add_executable(px4_landing_trajectory_test test/px4_landing_trajectory_test.cpp)
 target_link_libraries(px4_landing_trajectory_test PRIVATE hakoniwa_drone_control_adapter_px4)
 foreach(case velocity_continuity overshoot_and_return synchronized_descent height_setpoint hover_touchdown
-             navigator_timing takeoff_landing_and_reset cold_landing profile_off)
+             navigator_timing takeoff_landing_and_reset cold_landing profile_off
+             no_ground_distance ground_distance_landing ground_distance_transition ground_distance_takeoff)
     add_test(NAME px4_landing_trajectory.${case} COMMAND px4_landing_trajectory_test ${case})
 endforeach()
 
