@@ -119,12 +119,15 @@ struct Px4PositionControl3DBackend::TrajectoryState {
     float held_acceleration[3]{};
     float held_yaw{NAN};
     float held_yawspeed{NAN};
+    bool held_yaw_valid{false};
     std::optional<double> held_yaw_rate{};
     // navigator_delay_ms: the latest requested target, when it came, its delay, and the target in effect.
     matrix::Vector3f requested{NAN, NAN, NAN};
     bool requested_landing{false};
     std::optional<double> requested_yaw{};
     std::optional<double> effective_yaw{};
+    bool requested_waypoint_heading{false};
+    bool waypoint_heading{false};
     double requested_sec{0.0};
     double request_delay_sec{0.0};
     std::mt19937 delay_rng{};
@@ -141,6 +144,84 @@ struct Px4PositionControl3DBackend::TrajectoryState {
     bool direct_landing{false};
     double land_velocity{0.0};
     double land_acceleration{0.0};
+    Px4EstimatorReset reset{};
+    Px4EstimatorReset control_reset{};
+    Px4EstimatorReset task_reset{};
+    bool reset_tracking{false};
+    bool position_control_ran{false};
+    trajectory_setpoint_s activation_setpoint{PositionControl::empty_trajectory_setpoint};
+    double descend_last_update_sec{0.0};
+    double descend_yaw_offset{0.0};
+    float descend_velocity_offset{0.f};
+
+    void adjust_held_setpoint()
+    {
+        if (reset.xy_counter != control_reset.xy_counter) {
+            held_position[0] += reset.delta_xy[0];
+            held_position[1] += reset.delta_xy[1];
+        }
+        if (reset.z_counter != control_reset.z_counter) {
+            held_position[2] += reset.delta_z;
+        }
+        if (reset.vxy_counter != control_reset.vxy_counter) {
+            held_velocity[0] += reset.delta_vxy[0];
+            held_velocity[1] += reset.delta_vxy[1];
+        }
+        if (reset.vz_counter != control_reset.vz_counter) {
+            held_velocity[2] += reset.delta_vz;
+        }
+        if (reset.heading_counter != control_reset.heading_counter) {
+            held_yaw = matrix::wrap_pi(held_yaw + reset.delta_heading);
+        }
+    }
+
+    void follow_estimate(const matrix::Vector3f& estimated_position, const matrix::Vector3f& velocity)
+    {
+        const bool xy = reset.xy_counter != task_reset.xy_counter;
+        const bool z = reset.z_counter != task_reset.z_counter;
+        const bool vxy = reset.vxy_counter != task_reset.vxy_counter;
+        const bool vz = reset.vz_counter != task_reset.vz_counter;
+        position.forceSetPosition({xy ? estimated_position(0) : NAN, xy ? estimated_position(1) : NAN,
+                                   z ? estimated_position(2) : NAN});
+        position.forceSetVelocity({vxy ? velocity(0) : NAN, vxy ? velocity(1) : NAN, vz ? velocity(2) : NAN});
+        if (reset.heading_counter != task_reset.heading_counter) {
+            heading.reset(matrix::wrap_pi(heading.getSmoothedHeading() + reset.delta_heading));
+        }
+    }
+
+    void hold_reset_until_activation(const matrix::Vector3f& estimated_position,
+                                     const matrix::Vector3f& velocity, float yaw,
+                                     trajectory_setpoint_s& setpoint)
+    {
+        if (reset.xy_counter != control_reset.xy_counter) {
+            activation_setpoint.position[0] = estimated_position(0);
+            activation_setpoint.position[1] = estimated_position(1);
+        }
+        if (reset.z_counter != control_reset.z_counter) {
+            activation_setpoint.position[2] = estimated_position(2);
+        }
+        if (reset.vxy_counter != control_reset.vxy_counter) {
+            activation_setpoint.velocity[0] = velocity(0);
+            activation_setpoint.velocity[1] = velocity(1);
+        }
+        if (reset.vz_counter != control_reset.vz_counter) {
+            activation_setpoint.velocity[2] = velocity(2);
+        }
+        if (reset.heading_counter != control_reset.heading_counter) {
+            activation_setpoint.yaw = yaw;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            if (std::isfinite(activation_setpoint.position[axis])) {
+                setpoint.position[axis] = activation_setpoint.position[axis];
+            }
+            if (std::isfinite(activation_setpoint.velocity[axis])) {
+                setpoint.velocity[axis] = activation_setpoint.velocity[axis];
+            }
+        }
+        if (std::isfinite(activation_setpoint.yaw)) {
+            setpoint.yaw = activation_setpoint.yaw;
+        }
+    }
 };
 
 Px4PositionControl3DBackend::Px4PositionControl3DBackend(const Px4PositionControl3DBackendConfig& config)
@@ -176,8 +257,54 @@ void Px4PositionControl3DBackend::reset()
     trajectory_->direct_landing = false;
     trajectory_->land_velocity = 0.0;
     trajectory_->land_acceleration = 0.0;
+    trajectory_->reset = {};
+    trajectory_->control_reset = {};
+    trajectory_->task_reset = {};
+    trajectory_->reset_tracking = false;
+    trajectory_->position_control_ran = false;
+    trajectory_->activation_setpoint = PositionControl::empty_trajectory_setpoint;
+    trajectory_->waypoint_heading = false;
     yaw_locked_ = false;
     descending_ = false;
+}
+
+void Px4PositionControl3DBackend::set_estimator_reset(const Px4EstimatorReset& reset)
+{
+    auto& tr = *trajectory_;
+    if (!tr.position_control_ran) {
+        // Resets before position control started have already reached the estimates it starts with.
+        tr.control_reset = tr.task_reset = reset;
+    }
+    tr.reset = reset;
+    tr.reset_tracking = true;
+}
+
+void Px4PositionControl3DBackend::set_waypoint_heading(bool enabled)
+{
+    trajectory_->waypoint_heading = enabled;
+}
+
+std::optional<Px4SmoothedSetpoint> Px4PositionControl3DBackend::smoothed_setpoint() const
+{
+    const auto& tr = *trajectory_;
+    if (!tr.started || !tr.held_valid) {
+        return std::nullopt;
+    }
+    return Px4SmoothedSetpoint{
+        {tr.held_position[0], tr.held_position[1], tr.held_position[2]},
+        {tr.held_velocity[0], tr.held_velocity[1], tr.held_velocity[2]},
+        {tr.held_acceleration[0], tr.held_acceleration[1], tr.held_acceleration[2]},
+        tr.held_yaw_valid ? std::optional<double>{tr.held_yaw} : std::nullopt,
+    };
+}
+
+void Px4PositionControl3DBackend::adjust_velocity_filter_for_reset()
+{
+    const auto& tr = *trajectory_;
+    const auto& reset = tr.reset;
+    velocity_filter_->shift_velocity({reset.delta_vxy[0], reset.delta_vxy[1], reset.delta_vz},
+                                     reset.vxy_counter != tr.control_reset.vxy_counter,
+                                     reset.vz_counter != tr.control_reset.vz_counter);
 }
 
 // FlightModeManager runs on every position update (each position-control cycle, position or velocity
@@ -193,6 +320,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
     const PositionControl3DPositionInput& requested,
     double dt_sec)
 {
+    trajectory_->position_control_ran = true;
     if (requested.flight_phase == FlightPhase::Descend) {
         return run_descend(requested, dt_sec > 0.0 ? dt_sec : 0.0);
     }
@@ -210,6 +338,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
     yaw_locked_ = false;  // a position target gives its own heading
     advance_trajectory_clock(dt_sec);
     apply_common_state(*controller_, input.state, *velocity_filter_, dt_sec);
+    adjust_velocity_filter_for_reset();
 
     trajectory_setpoint_s setpoint = PositionControl::empty_trajectory_setpoint;
     setpoint.position[0] = f64(input.target_position.x);
@@ -231,6 +360,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
     apply_common_yaw_setpoint(setpoint, input.state, input.target_yaw_rad, input.target_yaw_rate_rad_sec);
     std::optional<double> output_yaw_rate = input.target_yaw_rate_rad_sec;
     output_yaw_rate = apply_trajectory(input, trajectory_landing, f64(dt_sec > 0.0 ? dt_sec : 0.0), setpoint);
+    trajectory_->control_reset = trajectory_->reset;
     apply_takeoff(setpoint, dt_sec > 0.0 ? dt_sec : 0.0);
     controller_->setInputSetpoint(setpoint);
 
@@ -341,14 +471,17 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
             trajectory.requested = target;
             trajectory.requested_landing = landing;
             trajectory.requested_yaw = target_yaw;
+            trajectory.requested_waypoint_heading = trajectory.waypoint_heading;
             trajectory.effective_yaw = target_yaw;
             trajectory.request_delay_sec = 0.0;
         }
         else if (landing != trajectory.requested_landing || (target - trajectory.requested).longerThan(1e-3f)
-                 || target_yaw != trajectory.requested_yaw) {
+                 || trajectory.waypoint_heading != trajectory.requested_waypoint_heading
+                 || (!trajectory.waypoint_heading && target_yaw != trajectory.requested_yaw)) {
             trajectory.requested = target;
             trajectory.requested_landing = landing;
             trajectory.requested_yaw = target_yaw;
+            trajectory.requested_waypoint_heading = trajectory.waypoint_heading;
             trajectory.requested_sec = trajectory.time_sec;
             const auto& choices = cfg.navigator_delay_ms;
             const std::size_t index = choices.size() == 1 ? 0
@@ -374,6 +507,9 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         // A new target waits for the next update too (FlightModeManager runs on the position, not on
         // the navigator's setpoint).
         if (trajectory.held_valid && trajectory.time_sec - trajectory.last_update_sec + 1e-9 < interval) {
+            // MulticopterPositionControl shifts the last published setpoint until FlightModeManager
+            // publishes one in the new frame. The smoother consumes the reset on its own update.
+            trajectory.adjust_held_setpoint();
             for (int axis = 0; axis < 3; ++axis) {
                 setpoint.position[axis] = trajectory.held_position[axis];
                 setpoint.velocity[axis] = trajectory.held_velocity[axis];
@@ -403,6 +539,8 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
                 setpoint.acceleration[axis] = NAN;
             }
             apply_common_yaw_setpoint(setpoint, input.state, std::nullopt, input.target_yaw_rate_rad_sec);
+        } else {
+            trajectory.hold_reset_until_activation(position, velocity, f64(input.state.yaw_rad), setpoint);
         }
         return input.target_yaw_rate_rad_sec;
     }
@@ -468,6 +606,7 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         trajectory.target_landing = landing;
         trajectory.unsmoothed_velocity_z = 0.f;
         trajectory.started = true;
+        trajectory.activation_setpoint = PositionControl::empty_trajectory_setpoint;
         // The start is an update of FlightModeManager too: the update history continues from it (no reset
         // to 0; SubscriptionInterval keeps the reference within one interval of now).
         trajectory.last_run_sec = trajectory.time_sec;
@@ -476,10 +615,14 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
                                                 trajectory.time_sec);
         trajectory.held_valid = false;
     }
-    else if (landing != trajectory.target_landing || (target - trajectory.target).longerThan(1e-3f)) {
-        trajectory.target = target;
-        trajectory.target_landing = landing;
+    else {
+        trajectory.follow_estimate(position, velocity);
+        if (landing != trajectory.target_landing || (target - trajectory.target).longerThan(1e-3f)) {
+            trajectory.target = target;
+            trajectory.target_landing = landing;
+        }
     }
+    trajectory.task_reset = trajectory.reset;
 
     // FlightTaskAuto::_updateTrajConstraints (no emergency braking, no takeoff ramp).
     auto& smoothing = trajectory.position;
@@ -543,6 +686,7 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         trajectory.held_acceleration[axis] = setpoint.acceleration[axis];
     }
     trajectory.held_valid = true;
+    trajectory.held_yaw_valid = target_yaw.has_value();
 
     // FlightTaskAuto::_smoothYaw: only a yaw target is smoothed; a yaw-rate command passes through.
     if (!target_yaw) {
@@ -609,9 +753,30 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
     double dt_sec)
 {
     auto& tr = *trajectory_;
-    if (!descending_) {
+    advance_trajectory_clock(dt_sec);
+    const bool entering_descend = !descending_;
+    if (entering_descend) {
         descending_ = true;
         descend_yaw_rad_ = input.state.yaw_rad;
+        tr.descend_yaw_offset = 0.0;
+        tr.descend_velocity_offset = 0.f;
+        tr.descend_last_update_sec = tr.last_update_sec;
+    }
+    if (tr.reset_tracking || entering_descend) {
+        const double interval = config_.trajectory.update_interval_sec;
+        if (interval <= 0.0 || tr.time_sec - tr.descend_last_update_sec + 1e-9 >= interval) {
+            tr.descend_yaw_offset = 0.0;
+            tr.descend_velocity_offset = 0.f;
+            tr.descend_last_update_sec = std::clamp(tr.descend_last_update_sec + interval,
+                                                   tr.time_sec - interval, tr.time_sec);
+        } else if (!entering_descend) {
+            if (tr.reset.heading_counter != tr.control_reset.heading_counter) {
+                tr.descend_yaw_offset += tr.reset.delta_heading;
+            }
+            if (tr.reset.vz_counter != tr.control_reset.vz_counter) {
+                tr.descend_velocity_offset += tr.reset.delta_vz;
+            }
+        }
     }
     // Any later phase starts from the vehicle's state, and does not resume a takeoff.
     tr.phase_seen = true;
@@ -620,7 +785,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
     tr.direct_landing = false;
     tr.unsmoothed_velocity_z = 0.f;
     yaw_locked_ = false;
-    advance_trajectory_clock(dt_sec);
+    tr.task_reset = tr.reset;
 
     PositionControl3DState vehicle = input.state;
     vehicle.velocity.x = 0.0;  // resets the horizontal velocity filter, as PX4
@@ -635,6 +800,8 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
     else {
         velocity_filter_->reset();
     }
+    adjust_velocity_filter_for_reset();
+    tr.control_reset = tr.reset;
     state.velocity(0) = state.velocity(1) = NAN;
     state.acceleration(0) = state.acceleration(1) = NAN;
     state.yaw = f64(vehicle.yaw_rad);
@@ -645,11 +812,17 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
     setpoint.acceleration[1] = 0.f;
     if (vertical_velocity_valid) {
         setpoint.velocity[2] = f64(config_.trajectory.land_speed_mps);
+        if (tr.descend_velocity_offset != 0.f) {
+            setpoint.velocity[2] += tr.descend_velocity_offset;
+        }
     }
     else {
         setpoint.acceleration[2] = 0.3f;
     }
     setpoint.yaw = f64(input.target_yaw_rad.value_or(descend_yaw_rad_));
+    if (tr.descend_yaw_offset != 0.0) {
+        setpoint.yaw = matrix::wrap_pi(setpoint.yaw + f64(tr.descend_yaw_offset));
+    }
     apply_takeoff(setpoint, dt_sec);
     controller_->resetIntegralXY();  // MulticopterPositionControl: the horizontal velocity is not controlled
     controller_->setInputSetpoint(setpoint);

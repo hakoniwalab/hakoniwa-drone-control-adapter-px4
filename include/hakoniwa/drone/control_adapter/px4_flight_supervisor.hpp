@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "hakoniwa/drone/control_adapter/flight_supervisor.hpp"
+#include "hakoniwa/drone/control_adapter/px4_estimator_reset.hpp"
 
 namespace hakoniwa::drone::control_adapter {
 
@@ -30,9 +31,10 @@ struct Px4FlightSupervisorConfig {
     float motor_current_low_offset_a{10.0f};     // MOTFAIL_LOW_OFF
     float motor_current_high_offset_a{10.0f};    // MOTFAIL_HIGH_OFF
     int actuator_failure_action{0};             // COM_ACT_FAIL_ACT (warn, hold, land, return, terminate)
+    double waypoint_yaw_acceptance_m{2.0};      // NAV_ACC_RAD for the navigator triplet
 };
 
-// What PX4's estimator publishes and Commander checks, beyond EkfEstimatedState.
+// What PX4's estimator publishes, beyond EkfEstimatedState.
 struct Px4EstimatorStatus {
     std::uint64_t imu_time_usec{0};  // the last IMU sample the estimator took (0: none)
     bool attitude_valid{false};
@@ -41,6 +43,7 @@ struct Px4EstimatorStatus {
     bool global_position_published{false};
     bool global_position_valid{false};
     double horizontal_position_error_m{std::numeric_limits<double>::infinity()};  // eph
+    Px4EstimatorReset reset{};
 };
 
 /**

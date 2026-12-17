@@ -395,6 +395,7 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
             }
         };
         optional("NAV_RCL_ACT", supervisor.manual_control_loss_action);
+        optional("NAV_ACC_RAD", supervisor.waypoint_yaw_acceptance_m);
         optional("COM_RCL_EXCEPT", supervisor.manual_control_loss_exceptions);
         optional("COM_RC_LOSS_T", supervisor.manual_control_loss_timeout_sec);
         optional("COM_FAIL_ACT_T", supervisor.failsafe_action_delay_sec);

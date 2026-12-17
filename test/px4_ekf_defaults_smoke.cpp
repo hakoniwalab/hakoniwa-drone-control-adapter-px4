@@ -114,6 +114,7 @@ int main()
     require_expected_defaults(params(adapter));
     config.px4_params.ekf2_rng_delay = 250.0;
     config.px4_params.ekf2_rng_pos_z = 0.05;
+    config.px4_params.ekf2_min_rng = 0.2;
     adapter.set_config(config);
     adapter.reset();
     initialize(adapter, 3'000'000);
@@ -123,5 +124,7 @@ int main()
         "the observation buffer must accommodate the configured range delay");
     require(nearly_equal(params(adapter).rng_pos_body(2), 0.05),
         "the EKF must receive the configured range mounting offset");
+    require(nearly_equal(params(adapter).ekf2_min_rng, 0.2),
+        "the EKF must receive the configured on-ground range");
     return EXIT_SUCCESS;
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hakoniwa/drone/control_adapter/px4_estimator_reset.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -106,6 +108,13 @@ struct Px4PositionControl3DBackendConfig {
     bool manual_yaw_lock{false};
 };
 
+struct Px4SmoothedSetpoint {
+    Vector3D position{};
+    Vector3D velocity{};
+    Vector3D acceleration{};
+    std::optional<double> yaw_rad{};
+};
+
 class Px4PositionControl3DBackend final : public IPositionControl3DBackend {
 public:
     explicit Px4PositionControl3DBackend(const Px4PositionControl3DBackendConfig& config);
@@ -122,6 +131,11 @@ public:
         double dt_sec) override;
 
     void set_config(const Px4PositionControl3DBackendConfig& config);
+
+    // PX4 automatic flight supplies each local-position sample's reset information before control.
+    void set_estimator_reset(const Px4EstimatorReset& reset);
+    void set_waypoint_heading(bool enabled);
+    std::optional<Px4SmoothedSetpoint> smoothed_setpoint() const;
 
 private:
     void apply_config();
@@ -141,6 +155,7 @@ private:
     struct TrajectoryState;
     TrajectoryState* trajectory_{nullptr};  // standard PX4 behavior build only
     void advance_trajectory_clock(double dt_sec);
+    void adjust_velocity_filter_for_reset();
     bool yaw_locked_{false};                 // manual_yaw_lock: a heading is held
     double locked_yaw_rad_{0.0};
     bool descending_{false};                 // FlightPhase::Descend: the heading at its start is held

@@ -145,6 +145,7 @@ static void apply_range_parameters(::parameters& params, const EkfAdapterConfig:
     apply(params.rng_pos_body(1), config.ekf2_rng_pos_y);
     apply(params.rng_pos_body(2), config.ekf2_rng_pos_z);
     apply(params.ekf2_rng_fog, config.ekf2_rng_fog);
+    apply(params.ekf2_min_rng, config.ekf2_min_rng);
 }
 
 void Px4EkfAdapter::ensure_initialized(std::uint64_t time_usec)
@@ -493,6 +494,14 @@ Px4EstimatorStatus Px4EkfAdapter::get_estimator_status() const
     float epv = 0.f;
     ekf_->get_ekf_lpos_accuracy(&eph, &epv);
     status.horizontal_position_error_m = static_cast<double>(eph);
+    auto& reset = status.reset;
+    ekf_->get_posNE_reset(reset.delta_xy.data(), &reset.xy_counter);
+    ekf_->get_posD_reset(&reset.delta_z, &reset.z_counter);
+    ekf_->get_velNE_reset(reset.delta_vxy.data(), &reset.vxy_counter);
+    ekf_->get_velD_reset(&reset.delta_vz, &reset.vz_counter);
+    matrix::Quatf delta_quaternion;
+    ekf_->get_quat_reset(&delta_quaternion(0), &reset.heading_counter);
+    reset.delta_heading = matrix::Eulerf(delta_quaternion).psi();
     return status;
 }
 

@@ -18,6 +18,20 @@ public:
     void configure(const Px4VelocityFilterConfig& config) { config_ = config; started_ = false; }
     void reset() { started_ = false; }
 
+    void shift_velocity(const matrix::Vector3f& delta, bool xy, bool z)
+    {
+        if (!started_) {
+            return;
+        }
+        if (xy) {
+            velocity_lp_[0].reset(velocity_lp_[0].getState() + delta(0));
+            velocity_lp_[1].reset(velocity_lp_[1].getState() + delta(1));
+        }
+        if (z) {
+            velocity_lp_[2].reset(velocity_lp_[2].getState() + delta(2));
+        }
+    }
+
     // velocity in, filtered velocity and its filtered derivative out (NED, per axis).
     void apply(matrix::Vector3f& velocity, matrix::Vector3f& acceleration, float dt_s)
     {

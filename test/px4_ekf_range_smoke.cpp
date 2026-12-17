@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 using namespace hakoniwa::drone::control_adapter;
 
@@ -14,6 +15,9 @@ constexpr double pi = 3.14159265358979323846;
 struct RunConfig {
     double target_height_m{3.0};
     double pitch_rad{0.0};
+    double ground_distance_m{0.01};
+    double min_valid_distance_m{0.1};
+    std::optional<double> min_range_m{};
     bool send_range{true};
     bool primary_range{false};
     bool biased_baro{false};
@@ -35,6 +39,7 @@ Result simulate(const RunConfig& run)
         config.px4_params.ekf2_rng_ctrl = 2;
         config.px4_params.ekf2_hgt_ref = 2;
     }
+    config.px4_params.ekf2_min_rng = run.min_range_m;
     Px4EkfAdapter ekf(config);
     Result result{};
     double ground_z = 0.0;
@@ -49,14 +54,14 @@ Result simulate(const RunConfig& run)
         ekf.set_in_air_status(airborne);
         ekf.set_vehicle_at_rest(!airborne);
 
-        double altitude = 0.01;
+        double altitude = run.ground_distance_m;
         double acceleration_down = 0.0;
         if (t >= 10.0) {
             altitude = run.target_height_m;
         } else if (airborne) {
             const double phase_rate = pi / 4.0;
             const double phase = phase_rate * (t - 6.0);
-            const double half_climb = (run.target_height_m - 0.01) / 2.0;
+            const double half_climb = (run.target_height_m - run.ground_distance_m) / 2.0;
             altitude += half_climb * (1.0 - std::cos(phase));
             acceleration_down = -half_climb * phase_rate * phase_rate * std::cos(phase);
         }
@@ -76,10 +81,11 @@ Result simulate(const RunConfig& run)
 
         const bool stopped = run.range_faults && t >= 23.0;
         if (run.send_range && !stopped && step % 12 == 0) {
-            const bool invalid = !airborne || (run.range_faults && t >= 18.0 && t < 20.0);
+            const bool bad_quality = run.range_faults && t >= 18.0 && t < 20.0;
             const bool outlier = run.range_faults && step == 4080;
-            const double distance = !airborne ? 0.1 : invalid || outlier ? 12.0 : altitude / c;
-            ekf.push_range({now, distance, invalid ? 0 : 100, 0.1, 12.0});
+            const double distance = bad_quality || outlier ? 12.0 : altitude / c;
+            const bool invalid = distance < run.min_valid_distance_m || bad_quality;
+            ekf.push_range({now, distance, invalid ? 0 : 100, run.min_valid_distance_m, 12.0});
         }
 
         ekf.update();
@@ -144,6 +150,29 @@ int main()
             "range aiding must be active before the outlier and time out without samples");
     require(faults.max_fault_height_change_m < 0.05,
             "one outlier, zero-quality samples and a stopped sensor must not upset height");
+
+    RunConfig below_valid_range{};
+    below_valid_range.primary_range = true;
+    below_valid_range.ground_distance_m = 0.2;
+    below_valid_range.min_valid_distance_m = 0.4;
+    below_valid_range.target_height_m = below_valid_range.ground_distance_m + 3.0;
+    const auto default_ground = simulate(below_valid_range);
+    below_valid_range.min_range_m = below_valid_range.ground_distance_m;
+    const auto configured_ground = simulate(below_valid_range);
+    std::cout << "3 m climb from below the valid range: " << default_ground.final_height_m
+              << " m with defaults, " << configured_ground.final_height_m << " m with configured ground range\n";
+    require(configured_ground.range_at_end && std::abs(configured_ground.final_height_m - 3.0) < 0.05,
+            "the configured ground range must preserve the takeoff height estimate");
+    require(default_ground.range_at_end && default_ground.final_height_m > 3.1,
+            "the legacy ground range must overestimate the climb in this setup");
+
+    below_valid_range.send_range = false;
+    const auto no_sensor_configured = simulate(below_valid_range);
+    below_valid_range.min_range_m.reset();
+    const auto no_sensor_default = simulate(below_valid_range);
+    require(!no_sensor_configured.range_at_end
+                && no_sensor_configured.final_height_m == no_sensor_default.final_height_m,
+            "the configured ground range must have no effect without range samples");
 
     std::cout << "3 m hover after barometer offset: " << baro_only.final_height_m
               << " m without range, " << with_range.final_height_m << " m with range\n"
