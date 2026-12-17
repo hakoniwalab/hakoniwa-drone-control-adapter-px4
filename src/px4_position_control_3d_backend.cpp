@@ -138,6 +138,8 @@ struct Px4PositionControl3DBackend::TrajectoryState {
     int takeoff_state{-1};            // -1 none, 0 spool-up, 1 ready, 2 ramp-up, 3 flight
     double takeoff_elapsed_sec{0.0};
     double takeoff_ramp_progress{0.0};
+    float velocity_limit_up_mps{0.f};
+    double takeoff_tilt_limit_rad{0.0};
     bool takeoff_limits_restored{true};
     bool phase_seen{false};
     // Descent ramp used by the landing profile when bypassing trajectory generation.
@@ -253,7 +255,9 @@ void Px4PositionControl3DBackend::reset()
     trajectory_->delay_rng.seed(config_.trajectory.navigator_delay_seed);
     trajectory_->takeoff_active = false;
     trajectory_->takeoff_state = -1;
+    trajectory_->takeoff_tilt_limit_rad = config_.tilt_limit_rad;
     trajectory_->takeoff_limits_restored = true;
+    controller_->setTiltLimit(f64(config_.tilt_limit_rad));
     trajectory_->phase_seen = false;
     trajectory_->direct_landing = false;
     trajectory_->land_velocity = 0.0;
@@ -365,10 +369,12 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
     }
 
     apply_common_yaw_setpoint(setpoint, input.state, input.target_yaw_rad, input.target_yaw_rate_rad_sec);
-    std::optional<double> output_yaw_rate = input.target_yaw_rate_rad_sec;
-    output_yaw_rate = apply_trajectory(input, trajectory_landing, f64(dt_sec > 0.0 ? dt_sec : 0.0), setpoint);
+    bool trajectory_active = false;
+    const auto output_yaw_rate =
+        apply_trajectory(input, trajectory_landing, f64(dt_sec > 0.0 ? dt_sec : 0.0), setpoint, trajectory_active);
     trajectory_->control_reset = trajectory_->reset;
     apply_takeoff(setpoint, dt_sec > 0.0 ? dt_sec : 0.0);
+    apply_velocity_limits(trajectory_active);
     controller_->setInputSetpoint(setpoint);
 
     const bool ok = controller_->update(f64(dt_sec > 0.0 ? dt_sec : 0.0));
@@ -403,13 +409,16 @@ void Px4PositionControl3DBackend::apply_takeoff(trajectory_setpoint_s& setpoint,
     }
     if (tr.takeoff_state == 3) {
         if (!tr.takeoff_limits_restored) {
-            // Flying: the usual limits (MPC_THR_MIN, MPC_TILTMAX_AIR, the climb limit).
-            controller_->setVelocityLimits(f64(config_.velocity_max_xy_mps), f64(config_.velocity_max_up_mps),
-                                           f64(config_.velocity_max_down_mps));
+            // Restore the usual climb and thrust limits as soon as flight begins.
+            tr.velocity_limit_up_mps = f64(config_.velocity_max_up_mps);
             controller_->setThrustLimits(f64(config_.thrust_min), f64(config_.thrust_max));
-            controller_->setTiltLimit(f64(config_.tilt_limit_rad));
             tr.takeoff_limits_restored = true;
         }
+        // PX4 slews from MPC_TILTMAX_LND to MPC_TILTMAX_AIR at 0.2 rad/s.
+        constexpr double tilt_slew_rate_rad_s = 0.2;
+        tr.takeoff_tilt_limit_rad = std::min(config_.tilt_limit_rad,
+                                           tr.takeoff_tilt_limit_rad + tilt_slew_rate_rad_s * dt_sec);
+        controller_->setTiltLimit(f64(tr.takeoff_tilt_limit_rad));
         return;
     }
     // TakeoffHandling::updateRamp: from -g / MPC_Z_VEL_P_ACC to the climb constraint (FlightTaskAuto's
@@ -423,11 +432,10 @@ void Px4PositionControl3DBackend::apply_takeoff(trajectory_setpoint_s& setpoint,
         speed_up = (tr.takeoff_ramp_progress < 1.0)
             ? vz_init + tr.takeoff_ramp_progress * (desired - vz_init) : desired;
     }
-    controller_->setVelocityLimits(f64(config_.velocity_max_xy_mps),
-                                   f64(std::fmin(speed_up, config_.velocity_max_up_mps)),
-                                   f64(config_.velocity_max_down_mps));
+    tr.velocity_limit_up_mps = f64(std::fmin(speed_up, config_.velocity_max_up_mps));
     controller_->setThrustLimits(0.f, f64(config_.thrust_max));  // ramping from zero thrust
-    controller_->setTiltLimit(f64(cfg.tilt_max_land_rad));       // MPC_TILTMAX_LND until flight
+    tr.takeoff_tilt_limit_rad = std::min(cfg.tilt_max_land_rad, config_.tilt_limit_rad);
+    controller_->setTiltLimit(f64(tr.takeoff_tilt_limit_rad));
     if (tr.takeoff_state == 2 && std::isfinite(setpoint.velocity[2])) {
         setpoint.acceleration[2] = NAN;  // the ramp is not amended by the acceleration feed-forward
     }
@@ -449,7 +457,8 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
     const PositionControl3DPositionInput& input,
     bool requested_landing,
     float dt_sec,
-    trajectory_setpoint_s& setpoint)
+    trajectory_setpoint_s& setpoint,
+    bool& trajectory_active)
 {
     auto& trajectory = *trajectory_;
     const bool plain_position_target = std::isfinite(input.target_position.x)
@@ -526,6 +535,7 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
                 setpoint.yaw = trajectory.held_yaw;
                 setpoint.yawspeed = trajectory.held_yawspeed;
             }
+            trajectory_active = true;
             return target_yaw ? trajectory.held_yaw_rate : input.target_yaw_rate_rad_sec;
         }
         trajectory_dt = static_cast<float>(trajectory.time_sec - trajectory.last_run_sec);
@@ -693,6 +703,7 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         trajectory.held_velocity[axis] = setpoint.velocity[axis];
         trajectory.held_acceleration[axis] = setpoint.acceleration[axis];
     }
+    trajectory_active = true;
     trajectory.held_valid = true;
     trajectory.held_yaw_valid = target_yaw.has_value();
 
@@ -835,6 +846,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
         setpoint.yaw = matrix::wrap_pi(setpoint.yaw + f64(tr.descend_yaw_offset));
     }
     apply_takeoff(setpoint, dt_sec);
+    apply_velocity_limits(false);
     controller_->resetIntegralXY();  // MulticopterPositionControl: the horizontal velocity is not controlled
     controller_->setInputSetpoint(setpoint);
     if (!controller_->update(f64(dt_sec))) {
@@ -876,6 +888,10 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_velocity(
         }
         setpoint.yaw = f64(locked_yaw_rad_);
     }
+    if (trajectory_->takeoff_state == 3) {
+        apply_takeoff(setpoint, dt_sec > 0.0 ? dt_sec : 0.0);
+    }
+    apply_velocity_limits(false);
     controller_->setInputSetpoint(setpoint);
 
     const bool ok = controller_->update(f64(dt_sec > 0.0 ? dt_sec : 0.0));
@@ -890,6 +906,16 @@ void Px4PositionControl3DBackend::set_config(const Px4PositionControl3DBackendCo
 {
     config_ = config;
     apply_config();
+}
+
+void Px4PositionControl3DBackend::apply_velocity_limits(bool trajectory_active)
+{
+    float speed_down = f64(config_.velocity_max_down_mps);
+    if (trajectory_active) {
+        // FlightTaskAuto leaves room for vertical position correction above the automatic descent speed.
+        speed_down = std::max(speed_down, 1.2f * f64(config_.trajectory.velocity_down_mps));
+    }
+    controller_->setVelocityLimits(f64(config_.velocity_max_xy_mps), trajectory_->velocity_limit_up_mps, speed_down);
 }
 
 void Px4PositionControl3DBackend::apply_config()
@@ -919,10 +945,8 @@ void Px4PositionControl3DBackend::apply_config()
             f64(config_.velocity_d_z)
         });
 
-    controller_->setVelocityLimits(
-        f64(config_.velocity_max_xy_mps),
-        f64(config_.velocity_max_up_mps),
-        f64(config_.velocity_max_down_mps));
+    trajectory_->velocity_limit_up_mps = f64(config_.velocity_max_up_mps);
+    apply_velocity_limits(false);
 
     controller_->setThrustLimits(
         f64(config_.thrust_min),

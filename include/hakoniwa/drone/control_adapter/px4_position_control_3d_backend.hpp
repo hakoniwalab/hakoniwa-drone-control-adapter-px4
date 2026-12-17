@@ -144,11 +144,13 @@ public:
 
 private:
     void apply_config();
+    void apply_velocity_limits(bool trajectory_active);
     std::optional<double> apply_trajectory(
         const PositionControl3DPositionInput& input,
         bool requested_landing,
         float dt_sec,
-        ::trajectory_setpoint_s& setpoint);
+        ::trajectory_setpoint_s& setpoint,
+        bool& trajectory_active);
     void apply_takeoff(::trajectory_setpoint_s& setpoint, double dt_sec);
     double landing_speed(double position_z) const;
     void apply_direct_landing(PositionControl3DPositionInput& input, double dt_sec);

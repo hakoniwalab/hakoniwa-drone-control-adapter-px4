@@ -1,5 +1,6 @@
 #include "hakoniwa/drone/control_adapter/px4_position_control_3d_backend.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -24,6 +25,186 @@ bool finite_quaternion(const AttitudeQuaternion& q)
 bool nearly_equal(double a, double b, double eps = 1e-5)
 {
     return std::fabs(a - b) <= eps;
+}
+
+void require_tilt(const PositionControl3DOutput& output, double expected_rad, const char* message)
+{
+    require(output.debug_thrust_sp.has_value(), "tilt test requires a thrust setpoint");
+    const auto& thrust = *output.debug_thrust_sp;
+    const double tilt_rad = std::atan2(std::hypot(thrust.x, thrust.y), -thrust.z);
+    if (!nearly_equal(tilt_rad, expected_rad)) {
+        std::cerr << message << ": expected " << expected_rad << " rad, got " << tilt_rad << " rad\n";
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void test_takeoff_tilt(Px4PositionControl3DBackendConfig config, const PositionControl3DState& hover_state)
+{
+    constexpr double dt = 0.0625;
+    constexpr double land_tilt_rad = 12.0 * M_PI / 180.0;
+    constexpr double tilt_slew_rad_s = 0.2;
+    const double air_tilt_rad = config.tilt_limit_rad;
+    config.trajectory.spoolup_sec = 0.0;
+    config.trajectory.takeoff_ramp_sec = 2.0 * dt;
+    config.velocity_p_xy = 8.0;
+    config.velocity_p_z = 2.0;
+    config.hover_thrust = 0.25;
+    config.decouple_horizontal_and_vertical_acceleration = true;
+
+    PositionControl3DPositionInput takeoff{};
+    takeoff.state = hover_state;
+    takeoff.target_position = {0.0, 0.0, -5.0};
+    takeoff.flight_phase = FlightPhase::Takeoff;
+    PositionControl3DPositionInput forward{};
+    forward.state = hover_state;
+    forward.target_position = {100.0, 0.0, 0.0};
+    // Pass the far target straight to position control so it commands enough tilt to hit the limit.
+    forward.feedforward_acceleration = Vector3D{};
+
+    Px4PositionControl3DBackend backend(config);
+    (void)backend.run_position(takeoff, dt);
+    require_tilt(backend.run_position(forward, dt), land_tilt_rad, "last ramp update must use MPC_TILTMAX_LND");
+    require_tilt(backend.run_position(forward, dt), land_tilt_rad + tilt_slew_rad_s * dt,
+                 "first flight update must slew from MPC_TILTMAX_LND");
+
+    PositionControl3DVelocityInput velocity{};
+    velocity.state = forward.state;
+    velocity.target_velocity.x = 5.0;
+    require_tilt(backend.run_velocity(velocity, 2.0 * dt), land_tilt_rad + tilt_slew_rad_s * 3.0 * dt,
+                 "velocity control in flight must continue the slew using its update interval");
+    for (int update = 4; update <= 20; ++update) {
+        const double expected = std::min(land_tilt_rad + tilt_slew_rad_s * dt * update, air_tilt_rad);
+        require_tilt(backend.run_position(forward, dt), expected, "flight tilt limit must slew up to MPC_TILTMAX_AIR");
+    }
+
+    backend.reset();
+    (void)backend.run_position(takeoff, dt);
+    require_tilt(backend.run_position(forward, dt), land_tilt_rad, "second takeoff must start at MPC_TILTMAX_LND");
+    require_tilt(backend.run_position(forward, dt), land_tilt_rad + tilt_slew_rad_s * dt,
+                 "second takeoff must start a fresh slew");
+    backend.reset();
+    require_tilt(backend.run_position(forward, dt), air_tilt_rad, "reset during the slew must restore MPC_TILTMAX_AIR");
+
+    config.trajectory.tilt_max_land_rad = 0.5;
+    Px4PositionControl3DBackend capped_backend(config);
+    (void)capped_backend.run_position(takeoff, dt);
+    require_tilt(capped_backend.run_position(forward, dt), air_tilt_rad,
+                 "MPC_TILTMAX_LND must be capped at MPC_TILTMAX_AIR");
+    require_tilt(capped_backend.run_position(forward, dt), air_tilt_rad,
+                 "flight must keep the cap if both limits coincide");
+
+    config.trajectory.takeoff_profile = false;
+    config.trajectory.tilt_max_land_rad = land_tilt_rad;
+    Px4PositionControl3DBackend disabled_backend(config);
+    (void)disabled_backend.run_position(takeoff, dt);
+    require_tilt(disabled_backend.run_position(forward, dt), air_tilt_rad,
+                 "disabled takeoff profile must use MPC_TILTMAX_AIR");
+}
+
+void test_automatic_descent_limit(Px4PositionControl3DBackendConfig config, PositionControl3DState state)
+{
+    constexpr double dt = 0.0625;
+    constexpr double normal_limit = 1.5;
+    constexpr double auto_limit = 1.8;
+    constexpr double higher_limit = 2.0;
+    config.velocity_max_down_mps = normal_limit;
+    config.trajectory.enabled = true;
+    config.trajectory.velocity_down_mps = 1.5;
+    config.velocity_i_z = 0.0;
+    config.velocity_d_z = 0.0;
+    state.position.z = -15.0;
+    // Start in descent so the smoother's initial velocity already exceeds either cap.
+    state.velocity.z = 2.5;
+    const auto check_limit = [&](const PositionControl3DOutput& output, double expected_limit,
+                                 const char* message, double acceleration_ff = 0.0) {
+        require(output.debug_thrust_sp.has_value(), "descent limit test requires a thrust setpoint");
+        // With no tilt or integral/derivative action, the NED thrust shows the clipped velocity.
+        constexpr double gravity = 9.80665;
+        const double acceleration = gravity * (1.0 + output.debug_thrust_sp->z / config.hover_thrust);
+        const double limited_velocity = state.velocity.z + (acceleration - acceleration_ff) / config.velocity_p_z;
+        if (!nearly_equal(limited_velocity, expected_limit)) {
+            std::cerr << message << ": expected " << expected_limit << " m/s, got " << limited_velocity << " m/s\n";
+            std::exit(EXIT_FAILURE);
+        }
+    };
+
+    PositionControl3DPositionInput position{};
+    position.state = state;
+    position.target_position = {0.0, 0.0, -1.0};
+    Px4PositionControl3DBackend automatic(config);
+    check_limit(automatic.run_position(position, dt), auto_limit, "automatic flight descent limit");
+
+    PositionControl3DVelocityInput velocity{};
+    velocity.state = state;
+    velocity.target_velocity.z = state.velocity.z;
+    check_limit(automatic.run_velocity(velocity, dt), normal_limit, "velocity limit after automatic flight");
+    const auto resumed = automatic.run_position(position, dt);
+    const auto resumed_setpoint = automatic.smoothed_setpoint();
+    require(resumed_setpoint.has_value(), "position control must resume trajectory generation");
+    check_limit(resumed, auto_limit, "automatic limit after velocity control", resumed_setpoint->acceleration.z);
+    auto bypass = position;
+    bypass.feedforward_velocity = Vector3D{};
+    check_limit(automatic.run_position(bypass, dt), normal_limit, "feedforward bypass limit after automatic flight");
+
+    auto higher_config = config;
+    higher_config.velocity_max_down_mps = higher_limit;
+    Px4PositionControl3DBackend higher(higher_config);
+    check_limit(higher.run_position(position, dt), higher_limit, "automatic flight with a higher MPC_Z_VEL_MAX_DN");
+
+    constexpr double position_control_period = 0.008;
+    auto timed_config = config;
+    timed_config.trajectory.update_interval_sec = 0.020;
+    Px4PositionControl3DBackend timed(timed_config);
+    for (int update = 0; update < 2; ++update) {
+        check_limit(timed.run_position(position, position_control_period), normal_limit,
+                    "limit before trajectory activation");
+    }
+    check_limit(timed.run_position(position, position_control_period), auto_limit, "limit on trajectory activation");
+    // Position control consumes both held and newly generated setpoints over several trajectory updates.
+    for (int update = 0; update < 8; ++update) {
+        const auto output = timed.run_position(position, position_control_period);
+        const auto setpoint = timed.smoothed_setpoint();
+        require(setpoint.has_value(), "timed trajectory must supply a setpoint after activation");
+        check_limit(output, auto_limit, "limit between trajectory updates", setpoint->acceleration.z);
+    }
+
+    auto takeoff_config = config;
+    takeoff_config.trajectory.takeoff_profile = true;
+    takeoff_config.trajectory.spoolup_sec = 0.0;
+    takeoff_config.trajectory.takeoff_ramp_sec = 2.0 * dt;
+    auto takeoff = position;
+    takeoff.target_position.z = -20.0;
+    takeoff.flight_phase = FlightPhase::Takeoff;
+    Px4PositionControl3DBackend takeoff_backend(takeoff_config);
+    check_limit(takeoff_backend.run_position(takeoff, dt), auto_limit, "descent limit during takeoff ramp-up");
+
+    auto landing_config = config;
+    landing_config.trajectory.landing_profile = true;
+    auto landing = position;
+    landing.flight_phase = FlightPhase::Landing;
+    Px4PositionControl3DBackend landing_backend(landing_config);
+    check_limit(landing_backend.run_position(landing, dt), auto_limit, "automatic landing descent limit");
+
+    auto descend_config = config;
+    descend_config.trajectory.land_speed_mps = state.velocity.z;
+    Px4PositionControl3DBackend descend_backend(descend_config);
+    check_limit(descend_backend.run_position(position, dt), auto_limit, "automatic limit before Descend");
+    auto descend = position;
+    descend.flight_phase = FlightPhase::Descend;
+    check_limit(descend_backend.run_position(descend, dt), normal_limit, "Descend limit after automatic flight");
+
+    config.trajectory.enabled = false;
+    Px4PositionControl3DBackend disabled(config);
+    check_limit(disabled.run_position(position, dt), normal_limit, "position limit with trajectory generation off");
+
+    landing_config.trajectory.jerk_mps3 = 1.0;
+    landing_config.trajectory.acceleration_down_mps2 = 1.0;
+    Px4PositionControl3DBackend direct_landing(landing_config);
+    check_limit(direct_landing.run_position(position, dt), auto_limit, "automatic limit before direct landing");
+    // With no horizontal position target, the independent ramp supplies 3 m/s and 1 m/s² on its second update.
+    landing.target_position.x = landing.target_position.y = NAN;
+    (void)direct_landing.run_position(landing, dt);
+    check_limit(direct_landing.run_position(landing, 3.0), normal_limit, "independent landing ramp limit", 1.0);
 }
 
 }  // namespace
@@ -58,6 +239,8 @@ int main()
         {},
         0.0
     };
+
+    test_automatic_descent_limit(config, hover_state);
 
     const PositionControl3DOutput hold = backend.run_position(
         PositionControl3DPositionInput{
@@ -246,6 +429,7 @@ int main()
     takeoff_config.trajectory.spoolup_sec = 1.0;
     takeoff_config.trajectory.takeoff_ramp_sec = 3.0;
     takeoff_config.trajectory.takeoff_speed_mps = 1.5;
+    test_takeoff_tilt(takeoff_config, hover_state);
     PositionControl3DPositionInput takeoff_input{};
     takeoff_input.state = hover_state;
     takeoff_input.target_position = {0.0, 0.0, -5.0};
