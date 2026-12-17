@@ -68,8 +68,8 @@ struct Px4PositionTrajectoryConfig {
     // the caller has sent a phase), and a Landing phase descends as FlightTaskAuto::_prepareLandSetpoints
     // (position_control.landing_profile 1; off: the landing target is tracked as any position target). The
     // speed is interpolated between MPC_LAND_SPEED at MPC_LAND_ALT2 and MPC_Z_V_AUTO_DN at MPC_LAND_ALT1 by the
-    // height above the takeoff point, shaped within MPC_ACC_DOWN_MAX and MPC_JERK_AUTO; the horizontal target
-    // is held. standard PX4 behavior build only.
+    // height above the takeoff point. With trajectory generation the landing uses the same smoothing
+    // as automatic flight. Otherwise XY is held and the descent uses an independent ramp.
     bool landing_profile{false};
     double land_speed_mps{0.7};              // MPC_LAND_SPEED
     double land_alt2_m{5.0};                 // MPC_LAND_ALT2
@@ -127,10 +127,12 @@ private:
     void apply_config();
     std::optional<double> apply_trajectory(
         const PositionControl3DPositionInput& input,
+        bool requested_landing,
         float dt_sec,
         ::trajectory_setpoint_s& setpoint);
     void apply_takeoff(::trajectory_setpoint_s& setpoint, double dt_sec);
-    void apply_landing(PositionControl3DPositionInput& input, double dt_sec);
+    double landing_speed(double position_z) const;
+    void apply_direct_landing(PositionControl3DPositionInput& input, double dt_sec);
     PositionControl3DOutput run_descend(const PositionControl3DPositionInput& input, double dt_sec);
 
     Px4PositionControl3DBackendConfig config_{};

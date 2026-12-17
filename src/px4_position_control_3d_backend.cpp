@@ -99,16 +99,14 @@ PositionControl3DOutput make_output(
 
 }  // namespace
 
-// PX4 SITL flies a position target (DO_REPOSITION) through FlightTaskAuto: PositionSmoothing turns the
-// target into a jerk-limited position/velocity/acceleration setpoint from the vehicle's position at
-// the command (navigator: previous = current position, next = current), and HeadingSmoothing limits
-// the yaw. Without it the controller steps straight to the target (more tilt, a shorter leg).
+// PX4 flies automatic position and landing targets through FlightTaskAuto: PositionSmoothing generates jerk-limited
+// position, velocity and acceleration setpoints, and HeadingSmoothing limits the yaw.
 struct Px4PositionControl3DBackend::TrajectoryState {
     PositionSmoothing position;
     HeadingSmoothing heading;
     bool started{false};
-    matrix::Vector3f previous_waypoint{};
     matrix::Vector3f target{};
+    bool target_landing{false};
     float unsmoothed_velocity_z{0.f};
     // update_interval_sec: time since start, of the last update (uORB SubscriptionInterval), and the
     // setpoint held until the next one.
@@ -124,6 +122,7 @@ struct Px4PositionControl3DBackend::TrajectoryState {
     std::optional<double> held_yaw_rate{};
     // navigator_delay_ms: the latest requested target, when it came, its delay, and the target in effect.
     matrix::Vector3f requested{NAN, NAN, NAN};
+    bool requested_landing{false};
     std::optional<double> requested_yaw{};
     std::optional<double> effective_yaw{};
     double requested_sec{0.0};
@@ -137,10 +136,9 @@ struct Px4PositionControl3DBackend::TrajectoryState {
     double takeoff_elapsed_sec{0.0};
     double takeoff_ramp_progress{0.0};
     bool takeoff_limits_restored{true};
-    // flight-phase support: the caller sends phases (the takeoff is no longer inferred), and the landing's
-    // shaped descent speed (down) and acceleration.
     bool phase_seen{false};
-    bool landing{false};
+    // Descent ramp used by the landing profile when bypassing trajectory generation.
+    bool direct_landing{false};
     double land_velocity{0.0};
     double land_acceleration{0.0};
 };
@@ -175,7 +173,7 @@ void Px4PositionControl3DBackend::reset()
     trajectory_->takeoff_state = -1;
     trajectory_->takeoff_limits_restored = true;
     trajectory_->phase_seen = false;
-    trajectory_->landing = false;
+    trajectory_->direct_landing = false;
     trajectory_->land_velocity = 0.0;
     trajectory_->land_acceleration = 0.0;
     yaw_locked_ = false;
@@ -200,7 +198,15 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
     }
     descending_ = false;
     PositionControl3DPositionInput input = requested;
-    apply_landing(input, dt_sec > 0.0 ? dt_sec : 0.0);
+    const bool trajectory_landing = config_.trajectory.enabled && config_.trajectory.landing_profile
+        && input.flight_phase == FlightPhase::Landing
+        && std::isfinite(input.target_position.x) && std::isfinite(input.target_position.y);
+    if (trajectory_landing) {
+        trajectory_->direct_landing = false;
+    }
+    else {
+        apply_direct_landing(input, dt_sec > 0.0 ? dt_sec : 0.0);
+    }
     yaw_locked_ = false;  // a position target gives its own heading
     advance_trajectory_clock(dt_sec);
     apply_common_state(*controller_, input.state, *velocity_filter_, dt_sec);
@@ -224,7 +230,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_position(
 
     apply_common_yaw_setpoint(setpoint, input.state, input.target_yaw_rad, input.target_yaw_rate_rad_sec);
     std::optional<double> output_yaw_rate = input.target_yaw_rate_rad_sec;
-    output_yaw_rate = apply_trajectory(input, f64(dt_sec > 0.0 ? dt_sec : 0.0), setpoint);
+    output_yaw_rate = apply_trajectory(input, trajectory_landing, f64(dt_sec > 0.0 ? dt_sec : 0.0), setpoint);
     apply_takeoff(setpoint, dt_sec > 0.0 ? dt_sec : 0.0);
     controller_->setInputSetpoint(setpoint);
 
@@ -304,14 +310,15 @@ void Px4PositionControl3DBackend::apply_takeoff(trajectory_setpoint_s& setpoint,
 
 std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
     const PositionControl3DPositionInput& input,
+    bool requested_landing,
     float dt_sec,
     trajectory_setpoint_s& setpoint)
 {
     auto& trajectory = *trajectory_;
-    const bool target_is_position = std::isfinite(input.target_position.x)
-        && std::isfinite(input.target_position.y) && std::isfinite(input.target_position.z);
-    if (!config_.trajectory.enabled || !target_is_position
-        || input.feedforward_velocity || input.feedforward_acceleration) {
+    const bool plain_position_target = std::isfinite(input.target_position.x)
+        && std::isfinite(input.target_position.y) && std::isfinite(input.target_position.z)
+        && !input.feedforward_velocity && !input.feedforward_acceleration;
+    if (!config_.trajectory.enabled || (!requested_landing && !plain_position_target)) {
         // Trajectory off, or not a plain position target (an axis left free, or the caller shapes
         // its own trajectory with a feedforward): pass it through unchanged.
         trajectory.started = false;
@@ -321,17 +328,26 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
     const matrix::Vector3f position = to_px4_vector(input.state.position);
     const matrix::Vector3f velocity = to_px4_vector(input.state.velocity);
     matrix::Vector3f target = to_px4_vector(input.target_position);
+    bool landing = requested_landing;
+    if (landing) {
+        // The navigator land waypoint has a finite altitude for the triplet. Its altitude is
+        // unused for landing, so keep it stable as the caller updates its height target.
+        target(2) = 0.f;
+    }
     std::optional<double> target_yaw = input.target_yaw_rad;
     if (!cfg.navigator_delay_ms.empty()) {
         // navigator_delay_ms: a new target reaches the trajectory after the navigator's delay.
         if (!trajectory.started) {
             trajectory.requested = target;
+            trajectory.requested_landing = landing;
             trajectory.requested_yaw = target_yaw;
             trajectory.effective_yaw = target_yaw;
             trajectory.request_delay_sec = 0.0;
         }
-        else if ((target - trajectory.requested).longerThan(1e-3f) || target_yaw != trajectory.requested_yaw) {
+        else if (landing != trajectory.requested_landing || (target - trajectory.requested).longerThan(1e-3f)
+                 || target_yaw != trajectory.requested_yaw) {
             trajectory.requested = target;
+            trajectory.requested_landing = landing;
             trajectory.requested_yaw = target_yaw;
             trajectory.requested_sec = trajectory.time_sec;
             const auto& choices = cfg.navigator_delay_ms;
@@ -341,6 +357,7 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         }
         if (trajectory.started && trajectory.time_sec - trajectory.requested_sec + 1e-9 < trajectory.request_delay_sec) {
             target = trajectory.target;  // the navigator has not published it yet
+            landing = trajectory.target_landing;
             target_yaw = trajectory.effective_yaw;
         }
         else {
@@ -376,8 +393,17 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
 
     if (!trajectory.started && config_.trajectory.update_interval_sec > 0.0
         && trajectory.time_sec - trajectory.last_update_sec + 1e-9 < config_.trajectory.update_interval_sec) {
-        // FlightModeManager activates the task on one of its updates: until the next update (the interval
-        // since the last one, on the position updates that never stop), the target passes through.
+        // FlightModeManager activates the task on an update. Until then there is no landing
+        // trajectory to hold, so keep the current state as its initial position and velocity.
+        // Other position targets pass through until the first update.
+        if (landing) {
+            for (int axis = 0; axis < 3; ++axis) {
+                setpoint.position[axis] = position(axis);
+                setpoint.velocity[axis] = velocity(axis);
+                setpoint.acceleration[axis] = NAN;
+            }
+            apply_common_yaw_setpoint(setpoint, input.state, std::nullopt, input.target_yaw_rate_rad_sec);
+        }
         return input.target_yaw_rate_rad_sec;
     }
     bool start_takeoff = !trajectory.started && cfg.takeoff_profile && trajectory.takeoff_state < 0;
@@ -386,9 +412,9 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         trajectory.phase_seen = true;
     }
     if (trajectory.phase_seen) {
-        // The caller's phase: the takeoff starts on its request and ends when it asks for anything else.
+        // Use the caller's phase, including the navigator delay before switching to landing.
         start_takeoff = start_takeoff && input.flight_phase == FlightPhase::Takeoff;
-        phase_ends_takeoff = input.flight_phase != FlightPhase::Takeoff;
+        phase_ends_takeoff = input.flight_phase != FlightPhase::Takeoff && (!requested_landing || landing);
     }
     else
     {
@@ -420,11 +446,26 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         }
     }
     if (!trajectory.started) {
-        // FlightTaskAuto::activate: start from the vehicle's state.
-        trajectory.position.reset(matrix::Vector3f{0.f, 0.f, 0.f}, velocity, position);
+        // FlightTaskAuto::activate: start from the vehicle's state. A fresh landing or a
+        // new task after landing must also discard the previous trajectory's segment timing.
+        if (landing || trajectory.target_landing) {
+            trajectory.position = PositionSmoothing{};
+        }
+        matrix::Vector3f acceleration{};
+        if (landing) {
+            // This PX4 revision seeds an inactive task from the estimated acceleration
+            // when no previous trajectory setpoint is available.
+            acceleration = to_px4_vector(input.state.acceleration);
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!std::isfinite(acceleration(axis))) {
+                    acceleration(axis) = 0.f;
+                }
+            }
+        }
+        trajectory.position.reset(acceleration, velocity, position);
         trajectory.heading.reset(f64(input.state.yaw_rad), 0.f);
-        trajectory.previous_waypoint = position;
         trajectory.target = target;
+        trajectory.target_landing = landing;
         trajectory.unsmoothed_velocity_z = 0.f;
         trajectory.started = true;
         // The start is an update of FlightModeManager too: the update history continues from it (no reset
@@ -435,10 +476,9 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
                                                 trajectory.time_sec);
         trajectory.held_valid = false;
     }
-    else if ((target - trajectory.target).longerThan(1e-3f)) {
-        // A new reposition: navigator stores the vehicle's position as the previous waypoint.
-        trajectory.previous_waypoint = position;
+    else if (landing != trajectory.target_landing || (target - trajectory.target).longerThan(1e-3f)) {
         trajectory.target = target;
+        trajectory.target_landing = landing;
     }
 
     // FlightTaskAuto::_updateTrajConstraints (no emergency braking, no takeoff ramp).
@@ -476,8 +516,15 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
         smoothing.forceSetPosition(matrix::Vector3f{NAN, NAN, position(2)});
     }
 
-    const matrix::Vector3f waypoints[3] = {trajectory.previous_waypoint, trajectory.target, trajectory.target};
-    const matrix::Vector3f feedforward_velocity{NAN, NAN, NAN};
+    // The reposition and land triplets have no adjacent waypoints. FlightTaskAuto uses
+    // the navigator target for both, and _prepareLandSetpoints replaces the middle Z
+    // with NAN and supplies a downwards velocity. All axes share the same smoothing.
+    matrix::Vector3f waypoints[3] = {trajectory.target, trajectory.target, trajectory.target};
+    matrix::Vector3f feedforward_velocity{NAN, NAN, NAN};
+    if (landing) {
+        waypoints[1](2) = NAN;
+        feedforward_velocity(2) = f64(landing_speed(input.state.position.z));
+    }
     PositionSmoothing::PositionSmoothingSetpoints smoothed{};
     smoothing.generateSetpoints(position, waypoints, feedforward_velocity, trajectory_dt, false, smoothed);
     trajectory.unsmoothed_velocity_z = smoothed.unsmoothed_velocity(2);
@@ -514,31 +561,36 @@ std::optional<double> Px4PositionControl3DBackend::apply_trajectory(
     return trajectory.held_yaw_rate;
 }
 
-// landing_profile: FlightTaskAuto::_prepareLandSetpoints. The horizontal target is held and the vertical
-// axis follows a descent speed (the altitude setpoint at the vehicle's), interpolated between MPC_LAND_SPEED
-// at MPC_LAND_ALT2 and MPC_Z_V_AUTO_DN at MPC_LAND_ALT1 by the height above the takeoff point and shaped as
-// PX4's trajectory: the acceleration moves toward the time-optimal one for the remaining speed change within
-// the jerk, bounded by the acceleration limit.
-void Px4PositionControl3DBackend::apply_landing(PositionControl3DPositionInput& input, double dt_sec)
+// FlightTaskAuto::_prepareLandSetpoints interpolates descent speed by height above ground.
+double Px4PositionControl3DBackend::landing_speed(double position_z) const
+{
+    const auto& tr = *trajectory_;
+    const auto& cfg = config_.trajectory;
+    const double ground_z = (tr.takeoff_state >= 0) ? static_cast<double>(tr.takeoff_ground_z) : 0.0;
+    const double h = ground_z - position_z;
+    const double t = (cfg.land_alt1_m > cfg.land_alt2_m)
+        ? std::clamp((h - cfg.land_alt2_m) / (cfg.land_alt1_m - cfg.land_alt2_m), 0.0, 1.0)
+        : (h > cfg.land_alt2_m ? 1.0 : 0.0);
+    return cfg.land_speed_mps + t * (cfg.velocity_down_mps - cfg.land_speed_mps);
+}
+
+// Without smoothing, hold XY and ramp the descent speed independently within the jerk and
+// acceleration limits. Using the vehicle's Z as the position target leaves zero height error.
+void Px4PositionControl3DBackend::apply_direct_landing(PositionControl3DPositionInput& input, double dt_sec)
 {
     auto& tr = *trajectory_;
     const auto& cfg = config_.trajectory;
     if (input.flight_phase != FlightPhase::Landing || !cfg.landing_profile) {
-        tr.landing = false;
+        tr.direct_landing = false;
         return;
     }
-    if (!tr.landing) {
-        tr.landing = true;
+    if (!tr.direct_landing) {
+        tr.direct_landing = true;
         tr.land_velocity = 0.0;
         tr.land_acceleration = 0.0;
         dt_sec = 0.0;
     }
-    const double ground_z = (tr.takeoff_state >= 0) ? static_cast<double>(tr.takeoff_ground_z) : 0.0;
-    const double h = ground_z - input.state.position.z;
-    const double t = (cfg.land_alt1_m > cfg.land_alt2_m)
-        ? std::clamp((h - cfg.land_alt2_m) / (cfg.land_alt1_m - cfg.land_alt2_m), 0.0, 1.0)
-        : (h > cfg.land_alt2_m ? 1.0 : 0.0);
-    const double target = cfg.land_speed_mps + t * (cfg.velocity_down_mps - cfg.land_speed_mps);
+    const double target = landing_speed(input.state.position.z);
     const double dv = target - tr.land_velocity;
     const double a_goal = std::clamp(std::copysign(std::sqrt(2.0 * cfg.jerk_mps3 * std::fabs(dv)), dv),
                                      -cfg.acceleration_down_mps2, cfg.acceleration_down_mps2);
@@ -546,9 +598,6 @@ void Px4PositionControl3DBackend::apply_landing(PositionControl3DPositionInput& 
     tr.land_velocity += tr.land_acceleration * dt_sec;
     input.target_position.z = input.state.position.z;
     input.feedforward_velocity = Vector3D{0.0, 0.0, tr.land_velocity};
-    // PX4 sends the ramp's acceleration with the descent speed (trajectory_setpoint.acceleration[2], up to
-    // about 1.4 m/s^2 at the start of the descent). Without it a heavy vehicle lagged the descent and touched
-    // down 0.2 s later than PX4 SITL (x500 0.09 s, 2026-10-17).
     input.feedforward_acceleration = Vector3D{0.0, 0.0, tr.land_acceleration};
 }
 
@@ -568,7 +617,7 @@ PositionControl3DOutput Px4PositionControl3DBackend::run_descend(
     tr.phase_seen = true;
     tr.started = false;
     tr.takeoff_active = false;
-    tr.landing = false;
+    tr.direct_landing = false;
     tr.unsmoothed_velocity_z = 0.f;
     yaw_locked_ = false;
     advance_trajectory_clock(dt_sec);

@@ -187,6 +187,30 @@ int main()
     require(std::fabs(after_velocity.debug_thrust_sp->x) < std::fabs(direct.debug_thrust_sp->x),
         "run_velocity must restart a softened position trajectory");
 
+    // Turn east while moving north at cruise speed. Integrate the horizontal thrust setpoint
+    // as acceleration so the trajectory sees the vehicle move through the turn.
+    auto turn_config = trajectory_config;
+    turn_config.trajectory.jerk_mps3 = 2.0;
+    Px4PositionControl3DBackend turning_backend(turn_config);
+    auto turn = distant_target;
+    turn.state.velocity.x = 5.0;
+    constexpr double turn_dt = 0.01;
+    turning_backend.run_position(turn, turn_dt);
+    turn.state.position.x += turn.state.velocity.x * turn_dt;
+    turn.target_position = {turn.state.position.x, 30.0, 0.0};
+    for (int i = 0; i < 200; ++i) {
+        const auto output = turning_backend.run_position(turn, turn_dt);
+        require(output.debug_thrust_sp.has_value(), "turn requires a thrust setpoint");
+        const auto& thrust = *output.debug_thrust_sp;
+        const double thrust_to_acceleration = 9.81 / turn_config.hover_thrust;
+        turn.state.velocity.x += thrust.x * thrust_to_acceleration * turn_dt;
+        turn.state.velocity.y += thrust.y * thrust_to_acceleration * turn_dt;
+        turn.state.position.x += turn.state.velocity.x * turn_dt;
+        turn.state.position.y += turn.state.velocity.y * turn_dt;
+    }
+    require(turn.state.velocity.y > 2.75,
+        "a right-angle reposition at cruise speed must curve toward the new target");
+
 #ifdef HAKO_ENABLE_GOTO_SPEED_LIMIT
     auto trajectory_response = [&](std::optional<double> speed_limit) {
         Px4PositionControl3DBackend test_backend(trajectory_config);

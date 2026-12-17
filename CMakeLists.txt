@@ -317,6 +317,13 @@ target_link_libraries(px4_trajectory_update_interval_test
 )
 add_test(NAME px4_trajectory_update_interval_test COMMAND px4_trajectory_update_interval_test)
 
+add_executable(px4_landing_trajectory_test test/px4_landing_trajectory_test.cpp)
+target_link_libraries(px4_landing_trajectory_test PRIVATE hakoniwa_drone_control_adapter_px4)
+foreach(case velocity_continuity overshoot_and_return synchronized_descent height_setpoint hover_touchdown
+             navigator_timing takeoff_landing_and_reset cold_landing profile_off)
+    add_test(NAME px4_landing_trajectory.${case} COMMAND px4_landing_trajectory_test ${case})
+endforeach()
+
 add_executable(px4_manual_yaw_lock_test
     test/px4_manual_yaw_lock_test.cpp
 )
