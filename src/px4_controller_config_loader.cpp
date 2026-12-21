@@ -404,6 +404,8 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
         optional("COM_POS_FS_EPH", supervisor.position_error_limit_m);
         optional("COM_SPOOLUP_TIME", supervisor.spoolup_sec);
         optional("CBRK_FLIGHTTERM", supervisor.flight_termination_breaker);
+        optional("FD_IMB_PROP_THR", supervisor.imbalanced_prop_threshold);
+        optional("IMU_INTEG_RATE", supervisor.imu_integration_rate_hz);
         optional("FD_FAIL_R", supervisor.max_roll_deg);
         optional("FD_FAIL_P", supervisor.max_pitch_deg);
         optional("FD_FAIL_R_TTRI", supervisor.max_roll_time_sec);

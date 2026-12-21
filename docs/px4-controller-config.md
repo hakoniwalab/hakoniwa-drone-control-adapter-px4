@@ -317,6 +317,8 @@ The parameters are optional, in any section, with PX4's names, units and default
 | `COM_POS_FS_EPH` | 5 m | Horizontal position error limit; 2.5 times while the position was valid; below 0: no limit |
 | `COM_SPOOLUP_TIME` | 1 s | Shared with the takeoff profile |
 | `CBRK_FLIGHTTERM` | 121212 | 121212: an excessive tilt only warns; 0: it terminates the flight |
+| `FD_IMB_PROP_THR` | 30 m/s² | Filtered accelerometer vibration metric above which an imbalanced propeller warns (0 disables the check) |
+| `IMU_INTEG_RATE` | 200 Hz | IMU output rate for the accelerometer variance calculation; must be positive |
 | `FD_FAIL_R` / `FD_FAIL_P` | 60 deg | Tilt limit; 0: not checked |
 | `FD_FAIL_R_TTRI` / `FD_FAIL_P_TTRI` | 0.3 s | Time above the limit |
 

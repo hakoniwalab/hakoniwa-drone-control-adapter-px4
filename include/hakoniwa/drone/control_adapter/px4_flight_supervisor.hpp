@@ -22,6 +22,8 @@ struct Px4FlightSupervisorConfig {
     double position_error_limit_m{5.0};          // COM_POS_FS_EPH (below 0: no limit)
     double spoolup_sec{1.0};                     // COM_SPOOLUP_TIME
     int flight_termination_breaker{121212};      // CBRK_FLIGHTTERM (121212: an excessive tilt only warns)
+    int imbalanced_prop_threshold{30};          // FD_IMB_PROP_THR (0: not checked)
+    int imu_integration_rate_hz{200};           // IMU_INTEG_RATE
     double max_roll_deg{60.0};                   // FD_FAIL_R (0: not checked)
     double max_pitch_deg{60.0};                  // FD_FAIL_P (0: not checked)
     double max_roll_time_sec{0.3};               // FD_FAIL_R_TTRI
@@ -58,6 +60,8 @@ struct Px4EstimatorStatus {
  *   call in between returns the last decision.
  * - PX4 takes no action on the estimator's innovation test ratios in flight:
  *   FlightModeReason::EstimateInconsistent is never returned.
+ * - With FD_IMB_PROP_THR, VehicleIMU and FailureDetector check accelerometer vibration and warn
+ *   of an imbalanced propeller.
  * - With FD_ACT_EN, EscChecks::checkMotorStatus checks current. ESC timeouts, error
  *   bits and ESC arming status are outside this implementation.
  * - Not reproduced: the pilot taking over with the sticks, and PX4's Disarm action, which is returned
@@ -78,7 +82,8 @@ public:
 
     void reset() override;
 
-    // Throws std::invalid_argument for backwards time or FD_ACT_EN without valid motor current.
+    // Throws std::invalid_argument for backwards time, non-increasing accelerometer sample times,
+    // or FD_ACT_EN without valid motor current.
     FlightSupervisorOutput update(const FlightSupervisorInput& input) override;
 
 private:
