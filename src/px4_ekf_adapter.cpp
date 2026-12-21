@@ -470,6 +470,10 @@ EkfEstimatedState Px4EkfAdapter::get_estimated_state() const
         state.range_hgt_fused = control_flags.rng_hgt;
     }
 
+    const auto& fault_flags = ekf_->fault_status_flags();
+    state.bad_acc_clipping = static_cast<bool>(fault_flags.bad_acc_clipping);
+    state.bad_acc_vertical = static_cast<bool>(fault_flags.bad_acc_vertical);
+
     state.horizontal_velocity_innovation_test_ratio =
         static_cast<double>(ekf_->getHorizontalVelocityInnovationTestRatio());
     state.vertical_velocity_innovation_test_ratio =

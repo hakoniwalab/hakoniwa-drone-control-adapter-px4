@@ -71,6 +71,7 @@ struct Phases {
     bool during_align{true};     // ever true before any clipping
     double first_rise_s{-1.0};   // seconds after the marks start when the flag first rose; -1 = never
     bool after_clear{true};      // at the end, 2 s after the marks stop
+    bool estimate_matches{true}; // get_estimated_state() carried both fault flags at every step
 };
 
 Phases run_ekf()
@@ -115,6 +116,15 @@ Phases run_ekf()
         }
         ekf.update();
         const bool flag = ekf.ekf_->fault_status_flags().bad_acc_clipping;
+        // #423 stage 4: the estimate reports the same two EKF2 fault flags (SL-CLP-030, level 3).
+        const auto estimate = ekf.get_estimated_state();
+        if (!estimate.bad_acc_clipping.has_value() || *estimate.bad_acc_clipping != flag) {
+            phases.estimate_matches = false;
+        }
+        if (!estimate.bad_acc_vertical.has_value()
+                || *estimate.bad_acc_vertical != ekf.ekf_->fault_status_flags().bad_acc_vertical) {
+            phases.estimate_matches = false;
+        }
         if (step <= align_steps) {
             phases.during_align = phases.during_align || flag;
         } else if (step <= align_steps + clip_steps) {
@@ -140,6 +150,7 @@ int main()
     require(phases.first_rise_s >= 0.9 && phases.first_rise_s <= 1.5,
         "bad_acc_clipping must first rise about 1 s after the marks start");
     std::cout << "first rise " << phases.first_rise_s << " s after the marks start" << std::endl;
+    require(phases.estimate_matches, "the estimate must report bad_acc_clipping and bad_acc_vertical as EKF2 has them");
     require(!phases.after_clear, "bad_acc_clipping must clear within 2 s after the marks stop");
     std::cout << "px4_accel_clipping_smoke: OK" << std::endl;
     return EXIT_SUCCESS;
