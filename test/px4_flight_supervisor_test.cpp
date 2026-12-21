@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 using namespace hakoniwa::drone::control_adapter;
 
@@ -26,6 +27,12 @@ struct Vehicle {
     FlightSupervisorInput input{};
     FlightSupervisorOutput output{};
     bool imu_running{true};
+    // Accelerometer samples at 1 kHz: gravity on z, a sine of this amplitude on x and y (92 Hz, a
+    // rotor's speed), every sample marked clipped on x when clip_marks is set.
+    double vibration_mps2{0.0};
+    bool clip_marks{false};
+    bool accel_running{true};
+    std::vector<FlightSupervisorAccelSample> samples;
     Px4FlightSupervisor supervisor;
     const std::uint64_t step_usec;
 
@@ -60,7 +67,23 @@ struct Vehicle {
 
     void step()
     {
+        const std::uint64_t previous = input.time_usec;
         input.time_usec += step_usec;
+        samples.clear();
+        if (accel_running) {
+            for (std::uint64_t t = previous + 1000 - previous % 1000; t <= input.time_usec; t += 1000) {
+                FlightSupervisorAccelSample sample{};
+                sample.time_usec = t;
+                const double wave = vibration_mps2 * std::sin(2.0 * 3.14159265358979 * 92.0 * t / 1e6);
+                sample.x = wave;
+                sample.y = wave;
+                sample.z = -9.80665;
+                sample.clipped = {clip_marks, false, false};
+                samples.push_back(sample);
+            }
+        }
+        input.accel_samples = samples.empty() ? nullptr : samples.data();
+        input.accel_sample_count = samples.size();
         if (imu_running) {
             status.imu_time_usec = input.time_usec;
         }
@@ -404,6 +427,109 @@ void invalid_use()
 
 }  // namespace
 
+// FailureDetector::updateImbalancedPropStatus: the metric (std x + std y) / 2 - std z of the
+// accelerometer, through a 5 s low-pass, against FD_IMB_PROP_THR (30). A sine of amplitude A has the
+// standard deviation A / sqrt(2): 100 m/s^2 gives 70.7, crossing 30 after about 28 updates of 0.1 s.
+double seconds_until_warning(Vehicle& v, bool warning, double limit_sec)
+{
+    const double start = v.now();
+    while (v.output.warning != warning) {
+        require(v.now() - start < limit_sec, "the imbalanced propeller warning did not change in time");
+        v.step();
+    }
+    return v.now() - start;
+}
+
+void imbalanced_propeller_warns()
+{
+    Vehicle v({}, true, 1000);
+    v.vibration_mps2 = 100.0;
+    const double raised = seconds_until_warning(v, true, 5.0);
+    require(raised > 2.6 && raised < 3.1, "the warning must come after about 2.8 s of a 70.7 m/s^2 metric");
+    require(is(v.output, ActiveFlightMode::Normal, FlightModeReason::ImbalancedPropeller, "AUTO_LOITER"),
+        "an imbalanced propeller only warns, keeping the requested mode");
+    v.run(20.0);
+    require(v.output.warning && v.output.active_mode == ActiveFlightMode::Normal,
+        "the warning stays while the vibration stays, without a mode change");
+
+    // About 4.3 s to fall from the settled 70.7 below 30 once the vibration stops.
+    v.vibration_mps2 = 0.0;
+    const double cleared = seconds_until_warning(v, false, 8.0);
+    require(cleared > 4.0 && cleared < 4.7, "the warning must clear when the filtered metric falls below 30");
+    require(is(v.output, ActiveFlightMode::Normal, FlightModeReason::None, "AUTO_LOITER"), "cleared reason");
+}
+
+void imbalanced_propeller_threshold_and_inputs()
+{
+    // Below the threshold: 70.7 never crosses 80.
+    Px4FlightSupervisorConfig high{};
+    high.imbalanced_prop_threshold = 80;
+    Vehicle h(high, true, 1000);
+    h.vibration_mps2 = 100.0;
+    h.run(30.0);
+    require(!h.output.warning, "a metric below FD_IMB_PROP_THR must not warn");
+
+    // FD_IMB_PROP_THR 0 turns the check off.
+    Px4FlightSupervisorConfig off{};
+    off.imbalanced_prop_threshold = 0;
+    Vehicle o(off, true, 1000);
+    o.vibration_mps2 = 300.0;
+    o.run(30.0);
+    require(!o.output.warning, "FD_IMB_PROP_THR 0 must not warn");
+
+    // No samples at all (an adapter host that passes none): nothing is published, nothing warns.
+    Vehicle n({}, true, 1000);
+    n.accel_running = false;
+    n.vibration_mps2 = 100.0;
+    n.run(30.0);
+    require(!n.output.warning, "without samples there is no metric");
+
+    // Clipped samples publish the status at every IMU output; the timing stays about the same
+    // because the detector takes the latest status once per 10 ms decision.
+    Vehicle c({}, true, 1000);
+    c.vibration_mps2 = 100.0;
+    c.clip_marks = true;
+    const double raised = seconds_until_warning(c, true, 5.0);
+    require(raised > 2.5 && raised < 3.2, "clipped samples must not change the warning time much");
+
+    // The IMU output rate and the threshold must be usable values.
+    Px4FlightSupervisorConfig bad_rate{};
+    bad_rate.imu_integration_rate_hz = 0;
+    bool threw = false;
+    try {
+        Px4FlightSupervisor s(bad_rate, [] { return Px4EstimatorStatus{}; });
+    }
+    catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, "IMU_INTEG_RATE 0 must be refused");
+    Px4FlightSupervisorConfig bad_threshold{};
+    bad_threshold.imbalanced_prop_threshold = -1;
+    threw = false;
+    try {
+        Px4FlightSupervisor s(bad_threshold, [] { return Px4EstimatorStatus{}; });
+    }
+    catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, "a negative FD_IMB_PROP_THR must be refused");
+}
+
+void excessive_tilt_takes_precedence_over_imbalance()
+{
+    Vehicle v({}, true, 1000);
+    v.vibration_mps2 = 100.0;
+    seconds_until_warning(v, true, 5.0);
+    v.tilt(70.0);
+    v.run(0.5);
+    require(v.output.warning && v.output.reason == FlightModeReason::ExcessiveTilt,
+        "a tilt warning names the tilt even while the propeller is imbalanced");
+    v.tilt(0.0);
+    v.run(0.5);
+    require(v.output.warning && v.output.reason == FlightModeReason::ImbalancedPropeller,
+        "back to the imbalance once the tilt clears");
+}
+
 int main()
 {
     position_lost_descends_at_once();
@@ -420,6 +546,9 @@ int main()
     motor_checks_wait_for_current_per_motor();
     motor_failure_actions();
     invalid_use();
+    imbalanced_propeller_warns();
+    imbalanced_propeller_threshold_and_inputs();
+    excessive_tilt_takes_precedence_over_imbalance();
     std::cout << "px4_flight_supervisor_test: PASS" << std::endl;
     return EXIT_SUCCESS;
 }

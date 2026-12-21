@@ -10,6 +10,8 @@
 
 #include <lib/hysteresis/hysteresis.h>
 #include <mathlib/mathlib.h>
+#include <mathlib/math/WelfordMeanVector.hpp>
+#include <mathlib/math/filter/AlphaFilter.hpp>
 #include <matrix/math.hpp>
 #include <modules/commander/ModeUtil/mode_requirements.hpp>
 #include <modules/commander/failsafe/failsafe.h>
@@ -51,6 +53,8 @@ void validate(const Px4FlightSupervisorConfig& config)
     not_negative(config.manual_control_loss_timeout_sec, "COM_RC_LOSS_T");
     not_negative(config.failsafe_action_delay_sec, "COM_FAIL_ACT_T");
     not_negative(config.spoolup_sec, "COM_SPOOLUP_TIME");
+    require(config.imbalanced_prop_threshold >= 0, "FD_IMB_PROP_THR must be 0 or more");
+    require(config.imu_integration_rate_hz > 0, "IMU_INTEG_RATE must be positive");
     not_negative(config.max_roll_deg, "FD_FAIL_R");
     not_negative(config.max_pitch_deg, "FD_FAIL_P");
     not_negative(config.max_roll_time_sec, "FD_FAIL_R_TTRI");
@@ -199,6 +203,22 @@ struct Px4FlightSupervisor::State {
     bool tilt_changed{false};
     std::array<MotorCurrentCheck, kMaxEscCount> motor_checks{};
 
+    // VehicleIMU publishes the latest accelerometer covariance at its output cadence.
+    math::WelfordMeanVector<float, 3> accel_mean;
+    std::optional<hrt_abstime> last_accel_sample_time;
+    hrt_abstime last_imu_output_time{0};
+    hrt_abstime last_imu_status_time{0};
+    bool accel_clipped{false};
+    struct ImuStatus {
+        hrt_abstime timestamp;
+        matrix::Vector3f var_accel;
+    };
+    std::optional<ImuStatus> pending_imu_status;
+    hrt_abstime previous_imu_status_time{0};
+    AlphaFilter<float> imbalanced_prop_lpf;
+    bool imbalanced_prop{false};
+    bool imbalance_changed{false};
+
     PositionValidity local_position;
     PositionValidity local_position_relaxed;
     PositionValidity global_position;
@@ -258,6 +278,69 @@ struct Px4FlightSupervisor::State {
     }
 
     bool tilt_failure() const { return roll_failure.get_state() || pitch_failure.get_state(); }
+
+    // VehicleIMU::UpdateAccel and Publish: samples are already in body axes.
+    void collect_accel_samples(const Px4FlightSupervisorConfig& config, const FlightSupervisorInput& input)
+    {
+        require(input.accel_sample_count == 0 || input.accel_samples != nullptr,
+            "accelerometer samples are missing");
+        auto previous = last_accel_sample_time;
+        for (std::size_t i = 0; i < input.accel_sample_count; ++i) {
+            const auto time = input.accel_samples[i].time_usec;
+            require(!previous || time > *previous, "accelerometer sample time did not increase");
+            previous = time;
+        }
+        if (config.imbalanced_prop_threshold == 0) {
+            last_accel_sample_time = previous;
+            return;
+        }
+
+        const auto interval = std::max<hrt_abstime>(1, 1000000 / config.imu_integration_rate_hz);
+        for (std::size_t i = 0; i < input.accel_sample_count; ++i) {
+            const auto& sample = input.accel_samples[i];
+            if (!last_accel_sample_time) {
+                last_imu_output_time = sample.time_usec;
+            }
+            last_accel_sample_time = sample.time_usec;
+            accel_mean.update(matrix::Vector3f{static_cast<float>(sample.x), static_cast<float>(sample.y),
+                static_cast<float>(sample.z)});
+            accel_clipped = accel_clipped || sample.clipped[0] || sample.clipped[1] || sample.clipped[2];
+            const auto elapsed = sample.time_usec - last_imu_output_time;
+            if (elapsed < interval) {
+                continue;
+            }
+            last_imu_output_time += (elapsed / interval) * interval;
+            const bool publish_interval_exceeded = sample.time_usec - last_imu_status_time >= 100_ms;
+            if (accel_mean.valid() && (publish_interval_exceeded || accel_clipped)) {
+                pending_imu_status = ImuStatus{sample.time_usec, accel_mean.covariance().diag()};
+                last_imu_status_time = sample.time_usec;
+                if (publish_interval_exceeded) {
+                    accel_mean.reset();
+                }
+            }
+            accel_clipped = false;
+        }
+    }
+
+    // FailureDetector::updateImbalancedPropStatus: consume only the newest published status.
+    void update_imbalance(const Px4FlightSupervisorConfig& config)
+    {
+        if (config.imbalanced_prop_threshold == 0 || !pending_imu_status) {
+            return;
+        }
+        const auto& status = *pending_imu_status;
+        const float dt = math::constrain((status.timestamp - previous_imu_status_time) * 1e-6f, 0.01f, 1.f);
+        previous_imu_status_time = status.timestamp;
+        imbalanced_prop_lpf.setParameters(dt, 5.f);
+        const float std_x = sqrtf(math::max(status.var_accel(0), 0.f));
+        const float std_y = sqrtf(math::max(status.var_accel(1), 0.f));
+        const float std_z = sqrtf(math::max(status.var_accel(2), 0.f));
+        const float metric = (std_x + std_y) / 2.f - std_z;
+        const bool detected = imbalanced_prop_lpf.update(metric) > config.imbalanced_prop_threshold;
+        imbalance_changed = detected != imbalanced_prop;
+        imbalanced_prop = detected;
+        pending_imu_status.reset();
+    }
 
     // EscChecks::checkMotorStatus, with the motor and ESC reports already in actuator order.
     void update_motor_failure(const Px4FlightSupervisorConfig& config, const FlightSupervisorInput& input)
@@ -350,6 +433,8 @@ struct Px4FlightSupervisor::State {
             || now - manual_control_time > to_usec(config.manual_control_loss_timeout_sec);
         flags.fd_critical_failure = tilt_failure();
         tilt_changed = false;
+        flags.fd_imbalanced_prop = imbalanced_prop;
+        imbalance_changed = false;
     }
 
     FlightModeReason reason() const
@@ -365,6 +450,9 @@ struct Px4FlightSupervisor::State {
         }
         if (flags.fd_motor_failure) {
             return FlightModeReason::MotorFailure;
+        }
+        if (flags.fd_imbalanced_prop) {
+            return FlightModeReason::ImbalancedPropeller;
         }
         if (flags.local_position_invalid || flags.global_position_invalid) {
             return FlightModeReason::PositionInvalid;
@@ -398,6 +486,7 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
     const hrt_abstime now = input.time_usec;
     require(!s.started || now >= s.last_call, "time_usec went back");
     const std::uint8_t nav_state = to_nav_state(input.requested_mode);
+    s.collect_accel_samples(config_, input);
     s.last_call = now;
 
     const Px4EstimatorStatus status = estimator_status_();
@@ -413,6 +502,9 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
     }
     s.update_tilt(config_, input);
 
+    if (!s.started || now >= s.last_failsafe_update + kFailsafeInterval) {
+        s.update_imbalance(config_);
+    }
     if (!s.started) {
         s.update_motor_failure(config_, input);
         s.update_flags(config_, status, now);
@@ -440,7 +532,7 @@ FlightSupervisorOutput Px4FlightSupervisor::update(const FlightSupervisorInput& 
 
     // Commander::run: the health checks follow, at their interval or at once after a change.
     if (now >= s.last_flags_update + kFlagsInterval || s.action != previous || s.armed != input.armed
-        || s.tilt_changed) {
+        || s.tilt_changed || s.imbalance_changed) {
         s.update_motor_failure(config_, input);
         s.update_flags(config_, status, now);
         s.last_flags_update = now;

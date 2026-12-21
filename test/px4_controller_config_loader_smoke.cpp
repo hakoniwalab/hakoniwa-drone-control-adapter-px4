@@ -345,6 +345,8 @@ int main()
     require(supervisor_defaults.motor_failure_time_sec == 1.0f, "MOTFAIL_TIME must default to 1");
     require(supervisor_defaults.motor_current_low_offset_a == 10.0f, "MOTFAIL_LOW_OFF must default to 10");
     require(supervisor_defaults.motor_current_high_offset_a == 10.0f, "MOTFAIL_HIGH_OFF must default to 10");
+    require(supervisor_defaults.imbalanced_prop_threshold == 30, "FD_IMB_PROP_THR must default to PX4's 30");
+    require(supervisor_defaults.imu_integration_rate_hz == 200, "IMU_INTEG_RATE must default to PX4's 200");
     auto explicit_supervisor = sample_config_text();
     replace_once(explicit_supervisor, position_marker,
         position_marker
@@ -364,7 +366,9 @@ int main()
           "      \"MOTFAIL_TIME\": 0.75,\n"
           "      \"MOTFAIL_LOW_OFF\": 2.5,\n"
           "      \"MOTFAIL_HIGH_OFF\": 3.5,\n"
-          "      \"COM_ACT_FAIL_ACT\": 2,\n");
+          "      \"COM_ACT_FAIL_ACT\": 2,\n"
+          "      \"FD_IMB_PROP_THR\": 45,\n"
+          "      \"IMU_INTEG_RATE\": 250,\n");
     const auto supervisor = loader.load_from_text(explicit_supervisor).flight_supervisor;
     require(supervisor.manual_control_loss_action == 3, "NAV_RCL_ACT not loaded");
     require(supervisor.manual_control_loss_exceptions == 2, "COM_RCL_EXCEPT not loaded");
@@ -383,6 +387,8 @@ int main()
     require(supervisor.motor_current_low_offset_a == 2.5f, "MOTFAIL_LOW_OFF not loaded");
     require(supervisor.motor_current_high_offset_a == 3.5f, "MOTFAIL_HIGH_OFF not loaded");
     require(supervisor.actuator_failure_action == 2, "COM_ACT_FAIL_ACT not loaded");
+    require(supervisor.imbalanced_prop_threshold == 45, "FD_IMB_PROP_THR not loaded");
+    require(supervisor.imu_integration_rate_hz == 250, "IMU_INTEG_RATE not loaded");
 
     std::cout << "loader smoke test passed" << std::endl;
     return EXIT_SUCCESS;
