@@ -276,6 +276,7 @@ void Px4EkfAdapter::push_imu(const EkfImuInput& exact_input, double dt_sec)
     input.xacc_mps2 = accel[0];
     input.yacc_mps2 = accel[1];
     input.zacc_mps2 = accel[2];
+    input.accel_clipping = rotate_clipping_to_body(sensor_model_v2_, input.accel_clipping);
 #endif
     if (!std::isfinite(dt_sec) || dt_sec <= 0.0 || dt_sec > 1.0) {
         return;
@@ -297,6 +298,9 @@ void Px4EkfAdapter::push_imu(const EkfImuInput& exact_input, double dt_sec)
         static_cast<float>(input.zacc_mps2 * dt_sec));
     imu.delta_ang_dt = static_cast<float>(dt_sec);
     imu.delta_vel_dt = static_cast<float>(dt_sec);
+    for (std::size_t axis = 0; axis < input.accel_clipping.size(); ++axis) {
+        imu.delta_vel_clipping[axis] = input.accel_clipping[axis];
+    }
     ekf_->setIMUData(imu);
 }
 

@@ -26,6 +26,9 @@ struct Px4SensorModelV2Config {
 std::array<double, 3> rotate_sensor_to_body(
     const Px4SensorModelV2Config& config,
     const std::array<double, 3>& sensor_value);
+std::array<bool, 3> rotate_clipping_to_body(
+    const Px4SensorModelV2Config& config,
+    const std::array<bool, 3>& sensor_clipping);
 std::array<double, 3> correct_mag_sensor_to_body(
     const Px4SensorModelV2Config& config,
     const std::array<double, 3>& sensor_value);
