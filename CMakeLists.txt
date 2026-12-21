@@ -639,6 +639,22 @@ if(HAKO_ENABLE_SENSOR_MODEL_V2)
     target_link_libraries(px4_sensor_model_v2_ekf_smoke PRIVATE
         hakoniwa_drone_control_adapter_px4)
     add_test(NAME px4_sensor_model_v2_ekf_smoke COMMAND px4_sensor_model_v2_ekf_smoke)
+
+    # #423 stage 2: accelerometer clipping marks in body axes reach EKF2.
+    add_executable(px4_accel_clipping_smoke
+        test/px4_accel_clipping_smoke.cpp)
+    target_include_directories(px4_accel_clipping_smoke PRIVATE
+        ${PX4_ROOT}/src
+        ${PX4_ROOT}/src/lib
+        ${PX4_ROOT}/src/lib/matrix
+        ${PX4_ROOT}/src/modules/ekf2
+        ${PX4_ROOT}/src/modules/ekf2/EKF
+        ${PX4_ROOT}/src/modules/ekf2/EKF/python)
+    target_compile_definitions(px4_accel_clipping_smoke PRIVATE
+        ${px4_ekf_definitions})
+    target_link_libraries(px4_accel_clipping_smoke PRIVATE
+        hakoniwa_drone_control_adapter_px4)
+    add_test(NAME px4_accel_clipping_smoke COMMAND px4_accel_clipping_smoke)
 endif()
 
 add_executable(px4_ekf_range_smoke test/px4_ekf_range_smoke.cpp)

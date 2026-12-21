@@ -6,6 +6,7 @@
 #include <conversion/rotation.h>
 #include <mathlib/mathlib.h>
 #include <matrix/matrix/math.hpp>
+#include <cmath>
 
 namespace hakoniwa::drone::control_adapter {
 
@@ -24,6 +25,22 @@ std::array<double, 3> rotate_sensor_to_body(
         static_cast<float>(sensor_value[1]),
         static_cast<float>(sensor_value[2])};
     return {result(0), result(1), result(2)};
+}
+
+std::array<bool, 3> rotate_clipping_to_body(
+    const Px4SensorModelV2Config& config,
+    const std::array<bool, 3>& sensor_clipping)
+{
+    // [SEN-ACC-410] Match PX4 VehicleIMU: rotate the clipping marks, then round their magnitudes.
+    const auto rotated = rotate_sensor_to_body(config, {
+        static_cast<double>(sensor_clipping[0]),
+        static_cast<double>(sensor_clipping[1]),
+        static_cast<double>(sensor_clipping[2])});
+    std::array<bool, 3> body_clipping{};
+    for (std::size_t axis = 0; axis < body_clipping.size(); ++axis) {
+        body_clipping[axis] = roundf(fabsf(static_cast<float>(rotated[axis]))) > 0;
+    }
+    return body_clipping;
 }
 
 std::array<double, 3> correct_mag_sensor_to_body(
