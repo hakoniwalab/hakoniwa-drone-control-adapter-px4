@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hakoniwa/drone/control_adapter/px4_estimator_reset.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -68,11 +70,14 @@ struct Px4PositionTrajectoryConfig {
     // the caller has sent a phase), and a Landing phase descends as FlightTaskAuto::_prepareLandSetpoints
     // (position_control.landing_profile 1; off: the landing target is tracked as any position target). The
     // speed is interpolated between MPC_LAND_SPEED at MPC_LAND_ALT2 and MPC_Z_V_AUTO_DN at MPC_LAND_ALT1 by the
-    // height above the takeoff point, shaped within MPC_ACC_DOWN_MAX and MPC_JERK_AUTO; the horizontal target
-    // is held. standard PX4 behavior build only.
+    // distance to ground (or height above the takeoff point). A valid ground distance at or below
+    // MPC_LAND_ALT3 selects MPC_LAND_CRWL. With trajectory generation the landing uses the same smoothing
+    // as automatic flight. Otherwise XY is held and the descent uses an independent ramp.
     bool landing_profile{false};
     double land_speed_mps{0.7};              // MPC_LAND_SPEED
     double land_alt2_m{5.0};                 // MPC_LAND_ALT2
+    double land_alt3_m{1.0};                 // MPC_LAND_ALT3
+    double land_crawl_speed_mps{0.3};        // MPC_LAND_CRWL
 };
 
 struct Px4PositionControl3DBackendConfig {
@@ -106,6 +111,13 @@ struct Px4PositionControl3DBackendConfig {
     bool manual_yaw_lock{false};
 };
 
+struct Px4SmoothedSetpoint {
+    Vector3D position{};
+    Vector3D velocity{};
+    Vector3D acceleration{};
+    std::optional<double> yaw_rad{};
+};
+
 class Px4PositionControl3DBackend final : public IPositionControl3DBackend {
 public:
     explicit Px4PositionControl3DBackend(const Px4PositionControl3DBackendConfig& config);
@@ -123,14 +135,26 @@ public:
 
     void set_config(const Px4PositionControl3DBackendConfig& config);
 
+    // PX4 automatic flight supplies each local-position sample's reset information before control.
+    void set_estimator_reset(const Px4EstimatorReset& reset);
+    // Supply each local-position sample's terrain estimate, or nullopt when unavailable.
+    void set_distance_to_ground(std::optional<double> distance_m);
+    void set_waypoint_heading(bool enabled);
+    std::optional<Px4SmoothedSetpoint> smoothed_setpoint() const;
+
 private:
     void apply_config();
+    void apply_velocity_limits(bool trajectory_active);
     std::optional<double> apply_trajectory(
         const PositionControl3DPositionInput& input,
+        bool requested_landing,
         float dt_sec,
-        ::trajectory_setpoint_s& setpoint);
+        ::trajectory_setpoint_s& setpoint,
+        bool& trajectory_active);
     void apply_takeoff(::trajectory_setpoint_s& setpoint, double dt_sec);
-    void apply_landing(PositionControl3DPositionInput& input, double dt_sec);
+    double landing_speed(double position_z) const;
+    void apply_direct_landing(PositionControl3DPositionInput& input, double dt_sec);
+    PositionControl3DOutput run_descend(const PositionControl3DPositionInput& input, double dt_sec);
 
     Px4PositionControl3DBackendConfig config_{};
     ::PositionControl* controller_{nullptr};
@@ -138,8 +162,11 @@ private:
     struct TrajectoryState;
     TrajectoryState* trajectory_{nullptr};  // standard PX4 behavior build only
     void advance_trajectory_clock(double dt_sec);
+    void adjust_velocity_filter_for_reset();
     bool yaw_locked_{false};                 // manual_yaw_lock: a heading is held
     double locked_yaw_rad_{0.0};
+    bool descending_{false};                 // FlightPhase::Descend: the heading at its start is held
+    double descend_yaw_rad_{0.0};
 };
 
 }  // namespace hakoniwa::drone::control_adapter

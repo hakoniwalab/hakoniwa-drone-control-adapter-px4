@@ -41,6 +41,9 @@ void apply_px4_parameter_defaults(::parameters& params)
     params.ekf2_req_vdrift = 0.2f;     // EKF2_REQ_VDRIFT
     params.ekf2_mag_check = 1;         // EKF2_MAG_CHECK
     params.ekf2_gyr_b_lim = 0.15f;     // EKF2_GYR_B_LIM (library 0.4)
+    params.ekf2_rng_sfe = 0.05f;      // EKF2_RNG_SFE (library 0)
+    params.ekf2_rng_fog = 3.0f;       // EKF2_RNG_FOG (library 0)
+    params.ekf2_min_rng = 0.01f;      // EKF2_MIN_RNG (library 0.1)
 }
 
 void Px4EkfAdapter::reset()
@@ -57,6 +60,7 @@ void Px4EkfAdapter::reset()
 #endif
     initialized_ = false;
     last_input_time_usec_ = 0;
+    last_imu_time_usec_ = 0;
 }
 
 void Px4EkfAdapter::set_config(const EkfAdapterConfig& config)
@@ -119,18 +123,43 @@ void Px4EkfAdapter::set_vehicle_at_rest(bool at_rest)
     ekf_->set_vehicle_at_rest(at_rest);
 }
 
+static void apply_range_parameters(::parameters& params, const EkfAdapterConfig::Px4EkfParams& config)
+{
+    const auto apply = [](float& param, const std::optional<double>& value) {
+        if (value) {
+            param = static_cast<float>(*value);
+        }
+    };
+    if (config.ekf2_rng_ctrl) {
+        params.ekf2_rng_ctrl = *config.ekf2_rng_ctrl;
+    }
+    apply(params.ekf2_rng_delay, config.ekf2_rng_delay);
+    apply(params.ekf2_rng_noise, config.ekf2_rng_noise);
+    apply(params.ekf2_rng_gate, config.ekf2_rng_gate);
+    apply(params.ekf2_rng_qlty_t, config.ekf2_rng_qlty_t);
+    apply(params.ekf2_rng_k_gate, config.ekf2_rng_k_gate);
+    apply(params.ekf2_rng_sfe, config.ekf2_rng_sfe);
+    apply(params.ekf2_rng_a_hmax, config.ekf2_rng_a_hmax);
+    apply(params.ekf2_rng_a_vmax, config.ekf2_rng_a_vmax);
+    apply(params.rng_pos_body(0), config.ekf2_rng_pos_x);
+    apply(params.rng_pos_body(1), config.ekf2_rng_pos_y);
+    apply(params.rng_pos_body(2), config.ekf2_rng_pos_z);
+    apply(params.ekf2_rng_fog, config.ekf2_rng_fog);
+    apply(params.ekf2_min_rng, config.ekf2_min_rng);
+}
+
 void Px4EkfAdapter::ensure_initialized(std::uint64_t time_usec)
 {
     if (initialized_) {
         return;
     }
 
-    if (gps_delay_ms_ > 0.0 || baro_delay_ms_ > 0.0) {
-        // EKF2 sizes its buffers for the largest delay (EKF2.cpp); 110 ms is PX4's default.
-        auto* params = ekf_->getParamHandle();
-        params->ekf2_delay_max = static_cast<float>(
-            std::max({static_cast<double>(params->ekf2_delay_max), gps_delay_ms_, baro_delay_ms_}));
-    }
+    auto* params = ekf_->getParamHandle();
+    apply_range_parameters(*params, config_.px4_params);
+    // EKF2 sizes its buffers for the largest configured sensor delay.
+    params->ekf2_delay_max = static_cast<float>(std::max({
+        static_cast<double>(params->ekf2_delay_max), gps_delay_ms_, baro_delay_ms_,
+        static_cast<double>(params->ekf2_rng_delay)}));
     ekf_->init(time_usec);
     apply_sensor_policy();
     ekf_->set_in_air_status(false);
@@ -247,6 +276,7 @@ void Px4EkfAdapter::push_imu(const EkfImuInput& exact_input, double dt_sec)
     input.xacc_mps2 = accel[0];
     input.yacc_mps2 = accel[1];
     input.zacc_mps2 = accel[2];
+    input.accel_clipping = rotate_clipping_to_body(sensor_model_v2_, input.accel_clipping);
 #endif
     if (!std::isfinite(dt_sec) || dt_sec <= 0.0 || dt_sec > 1.0) {
         return;
@@ -254,6 +284,7 @@ void Px4EkfAdapter::push_imu(const EkfImuInput& exact_input, double dt_sec)
 
     ensure_initialized(input.time_usec);
     last_input_time_usec_ = input.time_usec;
+    last_imu_time_usec_ = input.time_usec;
 
     estimator::imuSample imu{};
     imu.time_us = input.time_usec;
@@ -267,6 +298,9 @@ void Px4EkfAdapter::push_imu(const EkfImuInput& exact_input, double dt_sec)
         static_cast<float>(input.zacc_mps2 * dt_sec));
     imu.delta_ang_dt = static_cast<float>(dt_sec);
     imu.delta_vel_dt = static_cast<float>(dt_sec);
+    for (std::size_t axis = 0; axis < input.accel_clipping.size(); ++axis) {
+        imu.delta_vel_clipping[axis] = input.accel_clipping[axis];
+    }
     ekf_->setIMUData(imu);
 }
 
@@ -363,6 +397,19 @@ void Px4EkfAdapter::push_gps(const EkfHilGpsInput& exact_input)
     ekf_->setGpsData(gps);
 }
 
+void Px4EkfAdapter::push_range(const EkfRangeInput& input)
+{
+    ensure_initialized(input.time_usec);
+    ekf_->getFusionControlHandle()->rng.enabled = true;
+    ekf_->set_rangefinder_limits(
+        static_cast<float>(input.min_distance_m), static_cast<float>(input.max_distance_m));
+    estimator::sensor::rangeSample sample{};
+    sample.time_us = input.time_usec;
+    sample.rng = static_cast<float>(input.distance_m);
+    sample.quality = static_cast<std::int8_t>(input.quality_percent);
+    ekf_->setRangeData(sample);
+}
+
 void Px4EkfAdapter::update()
 {
     if (!initialized_) {
@@ -419,6 +466,13 @@ EkfEstimatedState Px4EkfAdapter::get_estimated_state() const
     state.gnss_pos_fused = control_flags.gnss_pos;
     state.gnss_vel_fused = control_flags.gnss_vel;
     state.gps_hgt_fused = control_flags.gps_hgt;
+    if (ekf_->getFusionControlHandle()->rng.enabled) {
+        state.range_hgt_fused = control_flags.rng_hgt;
+    }
+
+    const auto& fault_flags = ekf_->fault_status_flags();
+    state.bad_acc_clipping = static_cast<bool>(fault_flags.bad_acc_clipping);
+    state.bad_acc_vertical = static_cast<bool>(fault_flags.bad_acc_vertical);
 
     state.horizontal_velocity_innovation_test_ratio =
         static_cast<double>(ekf_->getHorizontalVelocityInnovationTestRatio());
@@ -429,6 +483,42 @@ EkfEstimatedState Px4EkfAdapter::get_estimated_state() const
     state.vertical_position_innovation_test_ratio =
         static_cast<double>(ekf_->getVerticalPositionInnovationTestRatio());
     return state;
+}
+
+Px4EstimatorStatus Px4EkfAdapter::get_estimator_status() const
+{
+    Px4EstimatorStatus status{};
+    if (!initialized_) {
+        return status;
+    }
+    // EKF2::PublishAttitude, PublishLocalPosition and PublishGlobalPosition
+    status.imu_time_usec = last_imu_time_usec_;
+    status.attitude_valid = ekf_->attitude_valid();
+    status.horizontal_position_valid = ekf_->isLocalHorizontalPositionValid();
+    status.altitude_valid = ekf_->isLocalVerticalPositionValid() || ekf_->isLocalVerticalVelocityValid();
+#if defined(CONFIG_EKF2_TERRAIN)
+    if (ekf_->isTerrainEstimateValid()) {
+        const float height = ekf_->getHagl();
+        if (std::isfinite(height)) {
+            status.distance_to_ground_m = std::max(height, 0.f);
+        }
+    }
+#endif
+    status.global_position_published = ekf_->global_origin_valid() && ekf_->control_status_flags().yaw_align;
+    status.global_position_valid = ekf_->isGlobalHorizontalPositionValid() && ekf_->isGlobalVerticalPositionValid();
+    float eph = 0.f;
+    float epv = 0.f;
+    ekf_->get_ekf_lpos_accuracy(&eph, &epv);
+    status.horizontal_position_error_m = static_cast<double>(eph);
+    auto& reset = status.reset;
+    ekf_->get_posNE_reset(reset.delta_xy.data(), &reset.xy_counter);
+    ekf_->get_posD_reset(&reset.delta_z, &reset.z_counter);
+    ekf_->get_velNE_reset(reset.delta_vxy.data(), &reset.vxy_counter);
+    ekf_->get_velD_reset(&reset.delta_vz, &reset.vz_counter);
+    matrix::Quatf delta_quaternion;
+    ekf_->get_quat_reset(&delta_quaternion(0), &reset.heading_counter);
+    reset.delta_heading = matrix::Eulerf(delta_quaternion).psi();
+    return status;
 }
 
 }  // namespace hakoniwa::drone::control_adapter

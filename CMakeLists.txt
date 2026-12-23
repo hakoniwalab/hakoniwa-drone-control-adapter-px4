@@ -39,6 +39,7 @@ add_library(hakoniwa_drone_control_adapter_px4 STATIC
     src/px4_control_allocation_hakoniwa_converter.cpp
     src/px4_control_allocation_backend.cpp
     src/px4_ekf_adapter.cpp
+    src/px4_flight_supervisor.cpp
     src/px4_horizontal_position_control_backend.cpp
     src/px4_position_control_3d_backend.cpp
     src/px4_rate_control_backend.cpp
@@ -63,6 +64,7 @@ add_library(hakoniwa_drone_control_adapter_px4 STATIC
     ${PX4_ROOT}/src/modules/ekf2/EKF/ekf_helper.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/estimator_interface.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/height_control.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/terrain_control.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/velocity_fusion.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/position_fusion.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/yaw_fusion.cpp
@@ -77,6 +79,10 @@ add_library(hakoniwa_drone_control_adapter_px4 STATIC
     ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/gnss/gps_control.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_control.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_fusion.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/range_finder_consistency_check.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_control.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_fusion.cpp
+    ${PX4_ROOT}/src/modules/ekf2/EKF/aid_sources/range_finder/sensor_range_finder.cpp
     ${PX4_ROOT}/src/modules/ekf2/EKF/yaw_estimator/EKFGSF_yaw.cpp
 )
 
@@ -148,12 +154,15 @@ target_compile_features(hakoniwa_drone_control_adapter_px4
         cxx_std_17
 )
 
-target_compile_definitions(hakoniwa_drone_control_adapter_px4
-    PRIVATE
-        CONFIG_EKF2_GNSS=1
-        CONFIG_EKF2_BAROMETER=1
-        CONFIG_EKF2_MAGNETOMETER=1
+# Keep EKF headers and compiled EKF sources on the same layout.
+set(px4_ekf_definitions
+    CONFIG_EKF2_GNSS=1
+    CONFIG_EKF2_BAROMETER=1
+    CONFIG_EKF2_MAGNETOMETER=1
+    CONFIG_EKF2_RANGE_FINDER=1
+    CONFIG_EKF2_TERRAIN=1
 )
+target_compile_definitions(hakoniwa_drone_control_adapter_px4 PRIVATE ${px4_ekf_definitions})
 if(HAKO_ENABLE_GOTO_SPEED_LIMIT)
     target_compile_definitions(hakoniwa_drone_control_adapter_px4
         PUBLIC HAKO_ENABLE_GOTO_SPEED_LIMIT)
@@ -165,6 +174,14 @@ target_sources(hakoniwa_drone_control_adapter_px4 PRIVATE
     ${PX4_ROOT}/src/lib/motion_planning/PositionSmoothing.cpp
     ${PX4_ROOT}/src/lib/motion_planning/VelocitySmoothing.cpp
     ${PX4_ROOT}/src/lib/motion_planning/HeadingSmoothing.cpp)
+
+# PX4's Commander failsafe state machine, unmodified, for Px4FlightSupervisor. It finds the PX4
+# parts it needs (messages, events, parameters) in px4_stubs.
+target_sources(hakoniwa_drone_control_adapter_px4 PRIVATE
+    ${PX4_ROOT}/src/modules/commander/failsafe/failsafe.cpp
+    ${PX4_ROOT}/src/modules/commander/failsafe/framework.cpp
+    ${PX4_ROOT}/src/modules/commander/ModeUtil/mode_requirements.cpp
+    ${PX4_ROOT}/src/lib/hysteresis/hysteresis.cpp)
 
 install(
     TARGETS hakoniwa_drone_control_adapter_px4
@@ -300,6 +317,18 @@ target_link_libraries(px4_trajectory_update_interval_test
 )
 add_test(NAME px4_trajectory_update_interval_test COMMAND px4_trajectory_update_interval_test)
 
+add_executable(px4_estimator_reset_test test/px4_estimator_reset_test.cpp)
+target_link_libraries(px4_estimator_reset_test PRIVATE hakoniwa_drone_control_adapter_px4)
+add_test(NAME px4_estimator_reset_test COMMAND px4_estimator_reset_test)
+
+add_executable(px4_landing_trajectory_test test/px4_landing_trajectory_test.cpp)
+target_link_libraries(px4_landing_trajectory_test PRIVATE hakoniwa_drone_control_adapter_px4)
+foreach(case velocity_continuity overshoot_and_return synchronized_descent height_setpoint hover_touchdown
+             navigator_timing takeoff_landing_and_reset cold_landing profile_off
+             no_ground_distance ground_distance_landing ground_distance_transition ground_distance_takeoff)
+    add_test(NAME px4_landing_trajectory.${case} COMMAND px4_landing_trajectory_test ${case})
+endforeach()
+
 add_executable(px4_manual_yaw_lock_test
     test/px4_manual_yaw_lock_test.cpp
 )
@@ -307,6 +336,12 @@ target_link_libraries(px4_manual_yaw_lock_test
     PRIVATE hakoniwa_drone_control_adapter_px4
 )
 add_test(NAME px4_manual_yaw_lock_test COMMAND px4_manual_yaw_lock_test)
+
+foreach(failsafe_test px4_flight_supervisor_test px4_flight_supervisor_ekf_test px4_descend_test)
+    add_executable(${failsafe_test} test/${failsafe_test}.cpp)
+    target_link_libraries(${failsafe_test} PRIVATE hakoniwa_drone_control_adapter_px4)
+    add_test(NAME ${failsafe_test} COMMAND ${failsafe_test})
+endforeach()
 
 add_executable(px4_ekf_sensor_delay_smoke
     test/px4_ekf_sensor_delay_smoke.cpp
@@ -532,6 +567,11 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/compose_px4_rate_control_config_smoke.py
 )
 
+add_test(
+    NAME px4_message_stand_in_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/px4_message_stand_in_test.py
+)
+
 # The PX4 IMU filter path is standard behavior.
 set(filter_test px4_imu_velocity_filters_smoke)
 add_executable(${filter_test}
@@ -570,9 +610,7 @@ target_include_directories(${ekf_default_test} PRIVATE
     ${PX4_ROOT}/src/modules/ekf2/EKF/python
 )
 target_compile_definitions(${ekf_default_test} PRIVATE
-    CONFIG_EKF2_GNSS=1
-    CONFIG_EKF2_BAROMETER=1
-    CONFIG_EKF2_MAGNETOMETER=1
+    ${px4_ekf_definitions}
     EXPECT_PX4_EKF_DEFAULTS
 )
 target_link_libraries(${ekf_default_test} PRIVATE hakoniwa_drone_control_adapter_px4)
@@ -589,9 +627,7 @@ if(HAKO_ENABLE_SENSOR_MODEL_V2)
         ${PX4_ROOT}/src/modules/ekf2/EKF
         ${PX4_ROOT}/src/modules/ekf2/EKF/python)
     target_compile_definitions(px4_sensor_model_v2_smoke PRIVATE
-        CONFIG_EKF2_GNSS=1
-        CONFIG_EKF2_BAROMETER=1
-        CONFIG_EKF2_MAGNETOMETER=1)
+        ${px4_ekf_definitions})
     target_link_libraries(px4_sensor_model_v2_smoke PRIVATE
         hakoniwa_drone_control_adapter_px4)
     add_test(NAME px4_sensor_model_v2_smoke COMMAND px4_sensor_model_v2_smoke)
@@ -603,4 +639,24 @@ if(HAKO_ENABLE_SENSOR_MODEL_V2)
     target_link_libraries(px4_sensor_model_v2_ekf_smoke PRIVATE
         hakoniwa_drone_control_adapter_px4)
     add_test(NAME px4_sensor_model_v2_ekf_smoke COMMAND px4_sensor_model_v2_ekf_smoke)
+
+    # #423 stage 2: accelerometer clipping marks in body axes reach EKF2.
+    add_executable(px4_accel_clipping_smoke
+        test/px4_accel_clipping_smoke.cpp)
+    target_include_directories(px4_accel_clipping_smoke PRIVATE
+        ${PX4_ROOT}/src
+        ${PX4_ROOT}/src/lib
+        ${PX4_ROOT}/src/lib/matrix
+        ${PX4_ROOT}/src/modules/ekf2
+        ${PX4_ROOT}/src/modules/ekf2/EKF
+        ${PX4_ROOT}/src/modules/ekf2/EKF/python)
+    target_compile_definitions(px4_accel_clipping_smoke PRIVATE
+        ${px4_ekf_definitions})
+    target_link_libraries(px4_accel_clipping_smoke PRIVATE
+        hakoniwa_drone_control_adapter_px4)
+    add_test(NAME px4_accel_clipping_smoke COMMAND px4_accel_clipping_smoke)
 endif()
+
+add_executable(px4_ekf_range_smoke test/px4_ekf_range_smoke.cpp)
+target_link_libraries(px4_ekf_range_smoke PRIVATE hakoniwa_drone_control_adapter_px4)
+add_test(NAME px4_ekf_range_smoke COMMAND px4_ekf_range_smoke)

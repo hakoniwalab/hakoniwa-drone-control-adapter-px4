@@ -158,6 +158,10 @@ int main()
         "missing COM_SPOOLUP_TIME must keep PX4 default");
     require(nearly_equal(config.position_control.trajectory.land_alt1_m, 10.0),
         "missing MPC_LAND_ALT1 must keep PX4 default");
+    require(nearly_equal(config.position_control.trajectory.land_alt3_m, 1.0),
+        "missing MPC_LAND_ALT3 must keep PX4 default");
+    require(nearly_equal(config.position_control.trajectory.land_crawl_speed_mps, 0.3),
+        "missing MPC_LAND_CRWL must keep PX4 default");
     require(nearly_equal(config.position_control.trajectory.tilt_max_land_rad, 12.0 * M_PI / 180.0),
         "missing MPC_TILTMAX_LND must keep PX4 default and convert it to radians");
     require(config.sensor_data_types.imu == sensor_data_type::kExact,
@@ -298,6 +302,8 @@ int main()
           "      \"MPC_TKO_RAMP_T\": 2.5,\n"
           "      \"COM_SPOOLUP_TIME\": 0.8,\n"
           "      \"MPC_LAND_ALT1\": 7.0,\n"
+          "      \"MPC_LAND_ALT3\": 1.5,\n"
+          "      \"MPC_LAND_CRWL\": 0.2,\n"
           "      \"MPC_TILTMAX_LND\": 15.0,\n");
     const auto trajectory = loader.load_from_text(explicit_trajectory).position_control.trajectory;
     require(trajectory.enabled, "trajectory_generation must enable trajectory");
@@ -325,8 +331,64 @@ int main()
     require(nearly_equal(trajectory.takeoff_ramp_sec, 2.5), "MPC_TKO_RAMP_T not loaded");
     require(nearly_equal(trajectory.spoolup_sec, 0.8), "COM_SPOOLUP_TIME not loaded");
     require(nearly_equal(trajectory.land_alt1_m, 7.0), "MPC_LAND_ALT1 not loaded");
+    require(nearly_equal(trajectory.land_alt3_m, 1.5), "MPC_LAND_ALT3 not loaded");
+    require(nearly_equal(trajectory.land_crawl_speed_mps, 0.2), "MPC_LAND_CRWL not loaded");
     require(nearly_equal(trajectory.tilt_max_land_rad, 15.0 * M_PI / 180.0),
         "MPC_TILTMAX_LND must be converted to radians");
+
+    const auto supervisor_defaults = loader.load_from_text(sample_config_text()).flight_supervisor;
+    require(supervisor_defaults.manual_control_loss_action == 2, "NAV_RCL_ACT must default to PX4's 2");
+    require(nearly_equal(supervisor_defaults.failsafe_action_delay_sec, 5.0), "COM_FAIL_ACT_T must default to 5");
+    require(supervisor_defaults.actuator_failure_enabled == 0, "FD_ACT_EN must default to 0");
+    require(supervisor_defaults.actuator_failure_action == 0, "COM_ACT_FAIL_ACT must default to 0");
+    require(supervisor_defaults.motor_current_per_thrust == 35.0f, "MOTFAIL_C2T must default to 35");
+    require(supervisor_defaults.motor_failure_time_sec == 1.0f, "MOTFAIL_TIME must default to 1");
+    require(supervisor_defaults.motor_current_low_offset_a == 10.0f, "MOTFAIL_LOW_OFF must default to 10");
+    require(supervisor_defaults.motor_current_high_offset_a == 10.0f, "MOTFAIL_HIGH_OFF must default to 10");
+    require(supervisor_defaults.imbalanced_prop_threshold == 30, "FD_IMB_PROP_THR must default to PX4's 30");
+    require(supervisor_defaults.imu_integration_rate_hz == 200, "IMU_INTEG_RATE must default to PX4's 200");
+    auto explicit_supervisor = sample_config_text();
+    replace_once(explicit_supervisor, position_marker,
+        position_marker
+        + "      \"NAV_RCL_ACT\": 3,\n"
+          "      \"COM_RCL_EXCEPT\": 2,\n"
+          "      \"COM_RC_LOSS_T\": 0.7,\n"
+          "      \"COM_FAIL_ACT_T\": 4.0,\n"
+          "      \"COM_POS_FS_EPH\": -1,\n"
+          "      \"COM_SPOOLUP_TIME\": 0.8,\n"
+          "      \"CBRK_FLIGHTTERM\": 0,\n"
+          "      \"FD_FAIL_R\": 50.0,\n"
+          "      \"FD_FAIL_P\": 45.0,\n"
+          "      \"FD_FAIL_R_TTRI\": 0.4,\n"
+          "      \"FD_FAIL_P_TTRI\": 0.2,\n"
+          "      \"FD_ACT_EN\": 1,\n"
+          "      \"MOTFAIL_C2T\": 21.5,\n"
+          "      \"MOTFAIL_TIME\": 0.75,\n"
+          "      \"MOTFAIL_LOW_OFF\": 2.5,\n"
+          "      \"MOTFAIL_HIGH_OFF\": 3.5,\n"
+          "      \"COM_ACT_FAIL_ACT\": 2,\n"
+          "      \"FD_IMB_PROP_THR\": 45,\n"
+          "      \"IMU_INTEG_RATE\": 250,\n");
+    const auto supervisor = loader.load_from_text(explicit_supervisor).flight_supervisor;
+    require(supervisor.manual_control_loss_action == 3, "NAV_RCL_ACT not loaded");
+    require(supervisor.manual_control_loss_exceptions == 2, "COM_RCL_EXCEPT not loaded");
+    require(nearly_equal(supervisor.manual_control_loss_timeout_sec, 0.7), "COM_RC_LOSS_T not loaded");
+    require(nearly_equal(supervisor.failsafe_action_delay_sec, 4.0), "COM_FAIL_ACT_T not loaded");
+    require(nearly_equal(supervisor.position_error_limit_m, -1.0), "COM_POS_FS_EPH not loaded");
+    require(nearly_equal(supervisor.spoolup_sec, 0.8), "COM_SPOOLUP_TIME not loaded");
+    require(supervisor.flight_termination_breaker == 0, "CBRK_FLIGHTTERM not loaded");
+    require(nearly_equal(supervisor.max_roll_deg, 50.0), "FD_FAIL_R not loaded");
+    require(nearly_equal(supervisor.max_pitch_deg, 45.0), "FD_FAIL_P not loaded");
+    require(nearly_equal(supervisor.max_roll_time_sec, 0.4), "FD_FAIL_R_TTRI not loaded");
+    require(nearly_equal(supervisor.max_pitch_time_sec, 0.2), "FD_FAIL_P_TTRI not loaded");
+    require(supervisor.actuator_failure_enabled == 1, "FD_ACT_EN not loaded");
+    require(supervisor.motor_current_per_thrust == 21.5f, "MOTFAIL_C2T not loaded");
+    require(supervisor.motor_failure_time_sec == 0.75f, "MOTFAIL_TIME not loaded");
+    require(supervisor.motor_current_low_offset_a == 2.5f, "MOTFAIL_LOW_OFF not loaded");
+    require(supervisor.motor_current_high_offset_a == 3.5f, "MOTFAIL_HIGH_OFF not loaded");
+    require(supervisor.actuator_failure_action == 2, "COM_ACT_FAIL_ACT not loaded");
+    require(supervisor.imbalanced_prop_threshold == 45, "FD_IMB_PROP_THR not loaded");
+    require(supervisor.imu_integration_rate_hz == 250, "IMU_INTEG_RATE not loaded");
 
     std::cout << "loader smoke test passed" << std::endl;
     return EXIT_SUCCESS;

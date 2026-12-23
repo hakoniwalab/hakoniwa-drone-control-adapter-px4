@@ -277,8 +277,8 @@ the demand, `status.clipped` is true when any actuator was clipped **or** any
 part of the demand stayed unallocated.
 
 The library is built without the PX4 parameter system. `px4_stubs/` provides a
-minimal `px4_platform_common/module_params.h` for this class only; PX4 sources
-stay unmodified.
+minimal `px4_platform_common/module_params.h` for this class and the failsafe code
+([Flight Supervisor](#flight-supervisor)); PX4 sources stay unmodified.
 
 - Before 2026-10-07 the backend used `ControlAllocationPseudoInverse` and only
   clipped each actuator. A large yaw demand then pushed rotors to their limits
@@ -291,6 +291,43 @@ stay unmodified.
   yaw scale is an order of magnitude smaller than the roll/pitch scale, so yaw
   was far stronger than on PX4. PID gains tuned before that date do
   not carry over.
+
+## Flight Supervisor
+
+`Px4FlightSupervisor` runs PX4's own failsafe state machine (`commander/failsafe`,
+unmodified) and builds its input flags as Commander's health checks do. Creating it
+is the host's choice; nothing here switches it on, and the other backends do not
+depend on it.
+
+```cpp
+Px4EkfAdapter ekf(ekf_config);
+Px4FlightSupervisor supervisor(
+    controller_config.flight_supervisor,
+    [&ekf] { return ekf.get_estimator_status(); });  // the EKF must outlive the supervisor
+```
+
+The parameters are optional, in any section, with PX4's names, units and defaults:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `NAV_RCL_ACT` | 2 | Action when manual control is lost: 0 off, 1 hold, 2 return, 3 land, 5 terminate, 6 disarm |
+| `COM_RCL_EXCEPT` | 0 | Modes in which that loss is ignored (bits) |
+| `COM_RC_LOSS_T` | 0.5 s | Time until manual control counts as lost |
+| `COM_FAIL_ACT_T` | 5 s | Hold before the action (only while the position is usable) |
+| `COM_POS_FS_EPH` | 5 m | Horizontal position error limit; 2.5 times while the position was valid; below 0: no limit |
+| `COM_SPOOLUP_TIME` | 1 s | Shared with the takeoff profile |
+| `CBRK_FLIGHTTERM` | 121212 | 121212: an excessive tilt only warns; 0: it terminates the flight |
+| `FD_IMB_PROP_THR` | 30 m/s² | Filtered accelerometer vibration metric above which an imbalanced propeller warns (0 disables the check) |
+| `IMU_INTEG_RATE` | 200 Hz | IMU output rate for the accelerometer variance calculation; must be positive |
+| `FD_FAIL_R` / `FD_FAIL_P` | 60 deg | Tilt limit; 0: not checked |
+| `FD_FAIL_R_TTRI` / `FD_FAIL_P_TTRI` | 0.3 s | Time above the limit |
+
+Every other failsafe parameter stays at PX4's default, because its input (battery,
+geofence, wind, ground station, motor failure) does not exist in the adapter.
+
+`FlightPhase::Descend` in `Px4PositionControl3DBackend` is PX4's `FlightTaskDescend`:
+`MPC_LAND_SPEED` downward, level, the heading held, no horizontal state used. It needs
+no switch; `landing_profile` shapes only `FlightPhase::Landing`.
 
 ## Relationship To Mapping
 

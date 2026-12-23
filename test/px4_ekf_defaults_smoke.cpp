@@ -48,6 +48,18 @@ void require_expected_defaults(const parameters& actual)
     require(nearly_equal(actual.ekf2_req_vdrift, 0.2), "ON: EKF2_REQ_VDRIFT is not PX4's default");
     require(actual.ekf2_mag_check == 1, "ON: EKF2_MAG_CHECK is not PX4's default");
     require(nearly_equal(actual.ekf2_gyr_b_lim, 0.15), "ON: EKF2_GYR_B_LIM is not PX4's default");
+    require(actual.ekf2_rng_ctrl == 1, "EKF2_RNG_CTRL must default to conditional");
+    require(nearly_equal(actual.ekf2_rng_delay, 5.0), "EKF2_RNG_DELAY must default to 5 ms");
+    require(nearly_equal(actual.ekf2_rng_noise, 0.1), "EKF2_RNG_NOISE must default to 0.1 m");
+    require(nearly_equal(actual.ekf2_rng_gate, 5.0), "EKF2_RNG_GATE must default to 5");
+    require(nearly_equal(actual.ekf2_rng_qlty_t, 1.0), "EKF2_RNG_QLTY_T must default to 1 s");
+    require(nearly_equal(actual.ekf2_rng_k_gate, 1.0), "EKF2_RNG_K_GATE must default to 1");
+    require(nearly_equal(actual.ekf2_rng_sfe, 0.05), "EKF2_RNG_SFE must default to 0.05");
+    require(nearly_equal(actual.ekf2_rng_a_hmax, 5.0), "EKF2_RNG_A_HMAX must default to 5 m");
+    require(nearly_equal(actual.ekf2_rng_a_vmax, 1.0), "EKF2_RNG_A_VMAX must default to 1 m/s");
+    require(actual.rng_pos_body.norm() == 0.f, "EKF2_RNG_POS_X/Y/Z must default to zero");
+    require(nearly_equal(actual.ekf2_rng_fog, 3.0), "EKF2_RNG_FOG must default to 3 m");
+    require(nearly_equal(actual.ekf2_min_rng, 0.01), "EKF2_MIN_RNG must default to 0.01 m");
 #else
     const parameters library_defaults{};
     require_library_defaults(actual, library_defaults);
@@ -100,5 +112,19 @@ int main()
     require(nearly_equal(params(adapter).ekf2_req_eph, 42.0),
         "configured EKF value must be restored after reset and initialization");
     require_expected_defaults(params(adapter));
+    config.px4_params.ekf2_rng_delay = 250.0;
+    config.px4_params.ekf2_rng_pos_z = 0.05;
+    config.px4_params.ekf2_min_rng = 0.2;
+    adapter.set_config(config);
+    adapter.reset();
+    initialize(adapter, 3'000'000);
+    require(nearly_equal(params(adapter).ekf2_rng_delay, 250.0),
+        "range delay must be applied on initialization");
+    require(nearly_equal(params(adapter).ekf2_delay_max, 250.0),
+        "the observation buffer must accommodate the configured range delay");
+    require(nearly_equal(params(adapter).rng_pos_body(2), 0.05),
+        "the EKF must receive the configured range mounting offset");
+    require(nearly_equal(params(adapter).ekf2_min_rng, 0.2),
+        "the EKF must receive the configured on-ground range");
     return EXIT_SUCCESS;
 }

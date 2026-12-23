@@ -5,6 +5,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 #ifdef HAKO_ENABLE_SENSOR_MODEL_V2
     // [SEN-COM-340] Load PX4 board rotation and IMU/GPS offsets for v2 compensation.
@@ -343,6 +344,8 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
         trajectory.landing_profile = has_key(text, "landing_profile") && extract_number(text, "landing_profile") != 0.0;
         optional("MPC_LAND_SPEED", trajectory.land_speed_mps);
         optional("MPC_LAND_ALT2", trajectory.land_alt2_m);
+        optional("MPC_LAND_ALT3", trajectory.land_alt3_m);
+        optional("MPC_LAND_CRWL", trajectory.land_crawl_speed_mps);
         if (has_key(text, "MPC_TILTMAX_LND")) {
             trajectory.tilt_max_land_rad = extract_number(text, "MPC_TILTMAX_LND") * M_PI / 180.0;
         }
@@ -383,6 +386,45 @@ Px4ControllerConfig Px4ControllerConfigLoader::load_from_text(const std::string&
         optional("MPC_Z_V_AUTO_DN", trajectory.velocity_down_mps);
         optional("MPC_YAWRAUTO_MAX", trajectory.yaw_rate_max_deg_s);
         optional("MPC_YAWRAUTO_ACC", trajectory.yaw_acceleration_max_deg_s2);
+    }
+
+    // The flight supervisor's parameters, optional with PX4's defaults.
+    {
+        auto& supervisor = config.flight_supervisor;
+        const auto optional = [&text](const char* key, auto& value) {
+            if (has_key(text, key)) {
+                value = static_cast<std::decay_t<decltype(value)>>(extract_number(text, key));
+            }
+        };
+        optional("NAV_RCL_ACT", supervisor.manual_control_loss_action);
+        optional("NAV_ACC_RAD", supervisor.waypoint_yaw_acceptance_m);
+        optional("COM_RCL_EXCEPT", supervisor.manual_control_loss_exceptions);
+        optional("COM_RC_LOSS_T", supervisor.manual_control_loss_timeout_sec);
+        optional("COM_FAIL_ACT_T", supervisor.failsafe_action_delay_sec);
+        optional("COM_POS_FS_EPH", supervisor.position_error_limit_m);
+        optional("COM_SPOOLUP_TIME", supervisor.spoolup_sec);
+        optional("CBRK_FLIGHTTERM", supervisor.flight_termination_breaker);
+        optional("FD_IMB_PROP_THR", supervisor.imbalanced_prop_threshold);
+        optional("IMU_INTEG_RATE", supervisor.imu_integration_rate_hz);
+        optional("FD_FAIL_R", supervisor.max_roll_deg);
+        optional("FD_FAIL_P", supervisor.max_pitch_deg);
+        optional("FD_FAIL_R_TTRI", supervisor.max_roll_time_sec);
+        optional("FD_FAIL_P_TTRI", supervisor.max_pitch_time_sec);
+        const auto optional_enum = [&text](const char* key, int& value, int max) {
+            if (has_key(text, key)) {
+                const double number = extract_number(text, key);
+                if (number < 0 || number > max || std::trunc(number) != number) {
+                    throw std::invalid_argument(std::string(key) + " must be an integer between 0 and " + std::to_string(max));
+                }
+                value = static_cast<int>(number);
+            }
+        };
+        optional_enum("FD_ACT_EN", supervisor.actuator_failure_enabled, 1);
+        optional("MOTFAIL_C2T", supervisor.motor_current_per_thrust);
+        optional("MOTFAIL_TIME", supervisor.motor_failure_time_sec);
+        optional("MOTFAIL_LOW_OFF", supervisor.motor_current_low_offset_a);
+        optional("MOTFAIL_HIGH_OFF", supervisor.motor_current_high_offset_a);
+        optional_enum("COM_ACT_FAIL_ACT", supervisor.actuator_failure_action, 4);
     }
 
     config.rate_control.gains.roll.p = extract_number(text, "MC_ROLLRATE_P");
